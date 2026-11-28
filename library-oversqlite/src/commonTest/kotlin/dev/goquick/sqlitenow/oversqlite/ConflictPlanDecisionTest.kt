@@ -17,33 +17,16 @@ class ConflictPlanDecisionTest {
         )
 
     @Test
-    fun keepLocalUpdateOverRemoteDeleteReinsertsWithTombstoneBase() {
-        val decision = buildConflictPlanDecision(context("UPDATE", 7, true, null), MergeResult.KeepLocal, localRow, emptySet())
-        val plan = assertIs<ConflictPlanDecision.Apply>(decision).plan
-        assertEquals(LocalRowAction.Upsert(localRow, PayloadSource.LOCAL_STATE), plan.localRowAction)
-        assertEquals(RowStateAction.Upsert(rowVersion = 7, deleted = true), plan.rowStateAction)
-        assertEquals(ResolvedDirtyIntent("INSERT", 7, RetryPayloadSource.LocalRow), plan.requeueIntent)
-    }
-
-    @Test
-    fun keepMergedUpdateOverRemoteDeleteReinsertsMergedPayload() {
+    fun staleUpdateRequiresLiveAuthoritativeRowForBothKeepDecisions() {
+        val deleted = context("UPDATE", 7, true, null)
+        val missing = context("UPDATE", 0, false, null)
         val merged = Json.parseToJsonElement("""{"id":"u1","name":"merged"}""")
-        val decision = buildConflictPlanDecision(
-            context("UPDATE", 7, true, null), MergeResult.KeepMerged(merged), localRow, setOf("id", "name"),
-        )
-        val plan = assertIs<ConflictPlanDecision.Apply>(decision).plan
-        assertEquals(LocalRowAction.Upsert(merged.jsonObject, PayloadSource.AUTHORITATIVE_WIRE), plan.localRowAction)
-        assertEquals(RowStateAction.Upsert(rowVersion = 7, deleted = true), plan.rowStateAction)
-        assertEquals(ResolvedDirtyIntent("INSERT", 7, RetryPayloadSource.LocalRow), plan.requeueIntent)
-    }
-
-    @Test
-    fun keepLocalUpdateOverMissingServerRowInsertsFromAbsentBaseline() {
-        val decision = buildConflictPlanDecision(context("UPDATE", 0, false, null), MergeResult.KeepLocal, localRow, emptySet())
-        val plan = assertIs<ConflictPlanDecision.Apply>(decision).plan
-        assertEquals(LocalRowAction.Upsert(localRow, PayloadSource.LOCAL_STATE), plan.localRowAction)
-        assertEquals(RowStateAction.Delete, plan.rowStateAction)
-        assertEquals(ResolvedDirtyIntent("INSERT", 0, RetryPayloadSource.LocalRow), plan.requeueIntent)
+        for (conflict in listOf(deleted, missing)) {
+            for (result in listOf(MergeResult.KeepLocal, MergeResult.KeepMerged(merged))) {
+                val decision = buildConflictPlanDecision(conflict, result, localRow, setOf("id", "name"))
+                assertIs<ConflictPlanDecision.Invalid>(decision)
+            }
+        }
     }
 
     @Test

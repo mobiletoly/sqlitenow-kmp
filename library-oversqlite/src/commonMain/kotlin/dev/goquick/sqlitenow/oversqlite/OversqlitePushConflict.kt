@@ -315,11 +315,6 @@ private fun buildInsertConflictPlan(
     }
 }
 
-/**
- * A kept local UPDATE retries as an UPDATE over the live authoritative row, or re-inserts the
- * row when the server deleted it meanwhile. The protocol accepts an INSERT whose base is the
- * tombstone version, so a kept edit never has to be dropped because of a remote delete.
- */
 private fun buildUpdateConflictPlan(
     payload: JsonObject,
     authoritative: AuthoritativeConflictState,
@@ -333,29 +328,8 @@ private fun buildUpdateConflictPlan(
         )
     )
 
-    is AuthoritativeConflictState.Deleted -> ConflictPlanDecision.Apply(
-        upsertRetryPlan(
-            payload = payload,
-            rowVersion = authoritative.rowVersion,
-            deleted = true,
-            retryOp = "INSERT",
-        )
-    )
-
-    AuthoritativeConflictState.Missing -> ConflictPlanDecision.Apply(
-        ConflictResolutionPlan(
-            localRowAction = LocalRowAction.Upsert(
-                payload = payload,
-                payloadSource = PayloadSource.LOCAL_STATE,
-            ),
-            rowStateAction = RowStateAction.Delete,
-            requeueIntent = ResolvedDirtyIntent(
-                op = "INSERT",
-                baseRowVersion = 0L,
-                payloadSource = RetryPayloadSource.LocalRow,
-            ),
-        )
-    )
+    is AuthoritativeConflictState.Deleted, AuthoritativeConflictState.Missing ->
+        ConflictPlanDecision.Invalid("Cannot keep a stale UPDATE when the authoritative row is deleted or missing")
 }
 
 private fun buildDeleteConflictPlan(authoritative: AuthoritativeConflictState): ConflictPlanDecision {

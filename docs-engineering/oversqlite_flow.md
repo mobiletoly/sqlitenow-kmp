@@ -402,9 +402,10 @@ For committed-remote replay pruning below the retained floor:
 - `last_bundle_seq_seen` advances only after authoritative replay succeeds locally
 - pull rejects a non-contiguous bundle sequence before applying anything, so the checkpoint can
   never skip a committed bundle even if the server misbehaves
-- a kept local UPDATE that conflicts with a remote DELETE retries as an INSERT whose base is the
-  tombstone version; `KeepLocal` and `KeepMerged` never have to drop an edit because of a remote
-  delete
+- a stale UPDATE requires a live authoritative row for `KeepLocal` or `KeepMerged`.
+  A deleted or missing row makes either decision invalid. An invalid automatic choice restores
+  the local edit to the dirty queue. An invalid explicit choice leaves the frozen request and
+  pending conflict intact. Choosing `AcceptServer` applies the authoritative absence.
 - source-recovery-required state survives restart until explicit rebuild succeeds
 - source recovery never strands or silently drops pending intent: `rebuild()` carries it onto the
   installed snapshot, and only `discardPendingIntentForRecovery()` may drop it
