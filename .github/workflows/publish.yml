@@ -153,9 +153,15 @@ jobs:
         run: |
           set -euo pipefail
 
+          notes=(--notes "SQLiteNow ${SQLITENOW_RELEASE_VERSION}")
+          notes_file="release-notes/${SQLITENOW_RELEASE_VERSION}.md"
+          if [[ -f "${notes_file}" ]]; then
+            notes=(--notes-file "${notes_file}")
+          fi
+
           gh release create "${SQLITENOW_RELEASE_TAG}" \
             --title "${SQLITENOW_RELEASE_TAG}" \
-            --notes "SQLiteNow ${SQLITENOW_RELEASE_VERSION}" \
+            "${notes[@]}" \
             --verify-tag \
             "swift/runtime/core/build/runtime-release-artifacts/SQLiteNowCoreRuntime-${SQLITENOW_RELEASE_VERSION}.xcframework.zip" \
             "swift/runtime/core/build/runtime-release-artifacts/SQLiteNowCoreRuntime-${SQLITENOW_RELEASE_VERSION}.artifact-manifest.json" \
