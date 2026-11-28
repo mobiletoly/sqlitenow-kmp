@@ -21,7 +21,13 @@ permissions:
   contents: write
 
 jobs:
+  conformance:
+    uses: ./.github/workflows/oversqlite-conformance.yml
+    permissions:
+      contents: read
+
   publish:
+    needs: conformance
     name: Release SQLiteNow artifacts
     runs-on: macos-26
     env:

@@ -255,6 +255,22 @@ tasks.register<Test>("oversqliteCrossRepoConformanceJvm") {
     outputs.upToDateWhen { false }
 }
 
+// Only these JVM tasks consume the shared fixture corpus. An explicit override must validate as supplied.
+listOf("jvmTest", "oversqliteComprehensiveJvm", "oversqliteCrossRepoConformanceJvm").forEach { name ->
+    tasks.named<Test>(name) {
+        val configured = providers.environmentVariable("OVERSQLITE_CONTRACTS_ROOT").orNull
+        require(configured == null || configured.isNotBlank()) { "OVERSQLITE_CONTRACTS_ROOT is blank" }
+        val corpus = configured?.let { project.file(it) } ?: rootProject.file("oversqlite-contracts")
+        environment("OVERSQLITE_CONTRACTS_ROOT", corpus.absolutePath)
+        inputs.dir(corpus)
+        if (name != "oversqliteCrossRepoConformanceJvm") {
+            inputs.files(corpus.parentFile.resolve("AGENTS.md"), corpus.parentFile.resolve("docs-engineering/oversqlite-validation.md"))
+            inputs.files(corpus.parentFile.resolve("specs/oversqlite-durable-recovery.md"),
+                corpus.parentFile.resolve("specs/oversqlite-fk-safe-sync-and-automatic-resolution.md"))
+        }
+    }
+}
+
 data class SnapshotMemoryProfile(
     val taskName: String,
     val rows: Int,

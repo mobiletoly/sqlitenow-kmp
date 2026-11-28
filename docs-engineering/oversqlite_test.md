@@ -32,7 +32,7 @@ It should:
 - be runnable without the live server
 - avoid emulator/simulator/browser runtime requirements
 - cover the canonical local oversqlite behavior catalog
-- remain the only oversqlite suite required in CI/CD for now
+- run from a SQLiteNow checkout using its own versioned fixtures
 
 The canonical home of `comprehensive` is `:library-oversqlite`.
 
@@ -137,6 +137,13 @@ Prefer these suite-level tasks over broad target tasks.
 | Purpose                            | Command                             |
 |------------------------------------|-------------------------------------|
 | Full host-side comprehensive suite | `./gradlew oversqliteComprehensive` |
+| Go OpenAPI and recovery authority pins | `./gradlew oversqliteCrossRepoConformance` |
+
+The JVM fixture tests use the checkout's `oversqlite-contracts/` directory by default.
+An explicit `OVERSQLITE_CONTRACTS_ROOT` must identify a valid corpus. The paired check
+also requires a Go checkout. It uses `-PgoOversyncRepo`, then `GO_OVERSYNC_REPO`,
+then the sibling `../go-oversync`, in that order. CI pins the Go revision in the
+[conformance workflow](../.github/workflows/oversqlite-conformance.yml).
 
 ### Shared Fixtures
 
@@ -269,7 +276,7 @@ Examples of broad target tasks that are not suite names:
 
 For now:
 
-- oversqlite `comprehensive` is the only required CI/CD suite
+- CI and release validation run both `oversqliteComprehensive` and `oversqliteCrossRepoConformance`
 - oversqlite `platform` is local-only
 - oversqlite `realserver` is local-only
 

@@ -6,6 +6,11 @@ import java.nio.file.Paths
 import java.security.MessageDigest
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.readLines
+import kotlin.io.path.readText
+import kotlin.test.assertEquals
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 internal fun oversqliteContractFixture(relativePath: String): Path {
     val corpusRoot = configuredOversqliteContractRoot(System.getenv("OVERSQLITE_CONTRACTS_ROOT"))
@@ -59,4 +64,29 @@ internal fun validateManifestPinnedCorpus(corpusRoot: Path) {
 internal fun configuredOversqliteContractRoot(configured: String?): Path {
     check(!configured.isNullOrBlank()) { "OVERSQLITE_CONTRACTS_ROOT is required for shared contract tests" }
     return Paths.get(configured)
+}
+
+internal fun assertRecoveryAuthorityPins(pinFile: Path, owner: String, checkout: Path) {
+    val pins = Json.parseToJsonElement(pinFile.readText()).jsonObject
+    val expected = setOf(
+        "go/AGENTS.md",
+        "go/specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+        "go/specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+        "go/specs/r0001-oversqlite-durable-recovery.md",
+        "go/specs/r0001-oversqlite-durable-recovery-checklist.md",
+        "go/specs/r0001-oversqlite-durable-recovery-validation.md",
+        "go/swagger/two_way_sync.yaml",
+        "kotlin/AGENTS.md",
+        "kotlin/docs-engineering/oversqlite-validation.md",
+        "kotlin/specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+        "kotlin/specs/oversqlite-durable-recovery.md",
+    )
+    assertEquals(expected, pins.keys)
+    val ownerPins = pins.filterKeys { it.startsWith("$owner/") }
+    check(ownerPins.isNotEmpty()) { "No recovery authority pins for $owner" }
+    for ((name, hash) in ownerPins) {
+        val bytes = Files.readAllBytes(checkout.resolve(name.substringAfter('/')))
+        val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals(hash.jsonPrimitive.content, actual, name)
+    }
 }

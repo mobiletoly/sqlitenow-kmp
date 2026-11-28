@@ -142,7 +142,7 @@ fun verifyNoLegacySqlJsProductionResidue(root: File, owner: String) {
 
 tasks.register<Exec>("oversqliteCrossRepoConformance") {
     group = "verification"
-    description = "Runs the fail-closed Oversqlite conformance checks against Go-owned Swagger."
+    description = "Runs the fail-closed Oversqlite conformance checks against Go-owned Swagger and recovery authorities."
     workingDir = rootDir
 
     doFirst {

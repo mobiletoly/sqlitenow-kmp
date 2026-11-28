@@ -197,6 +197,9 @@ class GoSwaggerConformanceTest {
 
     @Test
     fun outcomeEndpointsAndProtocolHeaderBindTheCurrentLifecycle() {
+        assertRecoveryAuthorityPins(
+            oversqliteContractFixture("recovery/authority-pins.json"), "go", goRoot.toPath(),
+        )
         val protocol = parameter("ProtocolVersionHeader")
         assertEquals("Oversync-Protocol-Version", protocol["name"])
         assertEquals("header", protocol["in"])

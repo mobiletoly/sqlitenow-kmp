@@ -1,8 +1,5 @@
 package dev.goquick.sqlitenow.oversqlite
 
-import java.nio.file.Path
-import java.security.MessageDigest
-import kotlin.io.path.readBytes
 import kotlin.io.path.readText
 import kotlin.test.*
 import kotlinx.serialization.json.*
@@ -24,22 +21,8 @@ class SharedRecoveryProtocolFixtureTest {
             "resolveRequests", "ackRequests", "retainedRequests", "snapshotRequests", "snapshots", "snapshotInvalid", "snapshotMetadataInvalid", "workflows", "requestCounts", "errors"), fixture.keys)
         assertEquals("durable-recovery", fixture.getValue("contract").jsonPrimitive.content)
         assertEquals("protocol-integral-decimal-strings", fixture.getValue("hashProjection").jsonPrimitive.content)
-        val file = oversqliteContractFixture("recovery/authority-pins.json")
-        val kotlin = file.parent.parent.parent
-        val go = Path.of(checkNotNull(System.getenv("GO_OVERSYNC_REPO")) { "GO_OVERSYNC_REPO required for authority pins" })
-        val expected = setOf("go/AGENTS.md", "kotlin/AGENTS.md", "kotlin/docs-engineering/oversqlite-validation.md",
-            "go/specs/p0000-oversqlite-protocol-simplification-and-efficiency.md", "go/specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
-            "go/specs/r0001-oversqlite-durable-recovery.md", "go/specs/r0001-oversqlite-durable-recovery-checklist.md",
-            "go/specs/r0001-oversqlite-durable-recovery-validation.md", "go/swagger/two_way_sync.yaml",
-            "kotlin/specs/oversqlite-fk-safe-sync-and-automatic-resolution.md", "kotlin/specs/oversqlite-durable-recovery.md")
-        val pins = Json.parseToJsonElement(file.readText()).jsonObject
-        assertEquals(expected, pins.keys)
-        for ((name, hash) in pins) {
-            val root = if (name.startsWith("go/")) go else kotlin
-            val bytes = root.resolve(name.substringAfter('/')).readBytes()
-            val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-            assertEquals(hash.jsonPrimitive.content, actual, name)
-        }
+        val pins = oversqliteContractFixture("recovery/authority-pins.json")
+        assertRecoveryAuthorityPins(pins, "kotlin", pins.parent.parent.parent)
     }
     @Test fun terminalOutcomeHashesAndStrictUnions() {
         cases("outcomes") { case ->
