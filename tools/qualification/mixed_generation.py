@@ -94,8 +94,18 @@ def run_checked(argv: list[str], *, cwd: Path, log: Path, env: dict[str, str] | 
     return completed.stdout
 
 
-def load_rows(selector: str, only: list[str]) -> list[dict[str, object]]:
-    manifest = json.loads(MANIFEST_PATH.read_text())
+def postgres_runtime(output: str, required_major: int) -> dict[str, str]:
+    fields = output.strip().split("|")
+    if (len(fields) != 5 or not fields[0].isdigit() or int(fields[0]) // 10000 != required_major
+            or fields[2:] != ["on", "on", "on"]):
+        raise RuntimeError(
+            f"mixed-generation qualification requires PostgreSQL {required_major} with "
+            f"fsync, synchronous_commit and full_page_writes on, observed {fields}"
+        )
+    return dict(zip(("version_num", "version", "fsync", "synchronous_commit", "full_page_writes"), fields))
+
+
+def select_rows(manifest: dict, selector: str, only: list[str]) -> list[dict[str, object]]:
     rows = manifest["rows"]
     if len(rows) != manifest["required_rows"] or len({row["id"] for row in rows}) != len(rows):
         raise RuntimeError("mixed-generation manifest must contain exactly 24 unique required rows")
@@ -183,20 +193,21 @@ def main() -> int:
     result: dict[str, object] = {"run_id": run_id, "database": database, "selector": args.selector, "status": "failed"}
     server: subprocess.Popen[str] | None = None
     candidate_before: dict[str, object] | None = None
+    database_created = False
     exit_code = 1
     try:
         candidate_before = mixed_generation_candidate_identity()
         (args.artifact_dir / "candidate-identity-before.json").write_text(json.dumps(candidate_before, indent=2, sort_keys=True) + "\n")
         result["candidate_identity_before"] = candidate_before
-        rows = load_rows(args.selector, args.only)
+        manifest = json.loads(MANIFEST_PATH.read_text())
+        rows = select_rows(manifest, args.selector, args.only)
         runtime = run_checked(
             ["psql", "--no-psqlrc", "--tuples-only", "--no-align", "--dbname", args.admin_url, "-c", "select current_setting('server_version_num'),current_setting('server_version'),current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes')"],
             cwd=ROOT, log=args.artifact_dir / "postgres-runtime.log",
-        ).strip().split("|")
-        if len(runtime) != 5 or int(runtime[0]) // 10000 != 16 or runtime[2:] != ["on", "on", "on"]:
-            raise RuntimeError(f"mixed-generation qualification requires PostgreSQL 16 with durability on|on|on, observed {runtime}")
-        result["postgresql"] = {"version_num": runtime[0], "version": runtime[1], "fsync": runtime[2], "synchronous_commit": runtime[3], "full_page_writes": runtime[4]}
+        )
+        result["postgresql"] = postgres_runtime(runtime, manifest["required_postgresql_major"])
         run_checked(["psql", "--dbname", args.admin_url, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE DATABASE "{database}"'], cwd=ROOT, log=args.artifact_dir / "create-database.log")
+        database_created = True
         run_checked(["psql", "--dbname", run_database_url, "-v", "ON_ERROR_STOP=1", "-c", DDL], cwd=ROOT, log=args.artifact_dir / "prepare-schema.log")
         peer_binary = args.artifact_dir / "mixed-generation-go-peer.test"
         run_checked(["env", "GOTOOLCHAIN=go1.25.12", "go", "test", "-c", "-o", str(peer_binary), "./oversqlite_e2e"], cwd=GO_ROOT, log=args.artifact_dir / "go-build.log", timeout=900)
@@ -216,7 +227,7 @@ def main() -> int:
         base_url = wait_for_server(server, args.artifact_dir / "server.log")
         selected = [str(row["selector"]) for row in rows]
         tests = [f"*{TEST_CLASS}.{name}" for name in selected]
-        gradle = ["./gradlew", ":platform-oversqlite-test:composeApp:jvmTest", "--no-daemon"] + sum((["--tests", test] for test in tests), [])
+        gradle = ["./gradlew", ":platform-oversqlite-test:composeApp:jvmTest", "--rerun", "--no-daemon"] + sum((["--tests", test] for test in tests), [])
         gradle_env = os.environ | {"MIXED_GENERATION_BASE_URL": base_url, "MIXED_GENERATION_GO_PEER_BINARY": str(peer_binary), "MIXED_GENERATION_DSN": run_database_url, "MIXED_GENERATION_REQUIRED": "1", "MIXED_GENERATION_KMP_CLASSPATH": kmp_classpath}
         command_log(args.artifact_dir / "gradle-command.json", gradle, cwd=ROOT, env={k: gradle_env[k] for k in ("MIXED_GENERATION_BASE_URL", "MIXED_GENERATION_GO_PEER_BINARY", "MIXED_GENERATION_DSN", "MIXED_GENERATION_REQUIRED")})
         test_started = time.time()
@@ -228,10 +239,13 @@ def main() -> int:
         result["error"] = str(error)
     finally:
         terminate(server)
-        try:
-            run_checked(["psql", "--dbname", args.admin_url, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'], cwd=ROOT, log=args.artifact_dir / "drop-database.log")
-        except Exception as cleanup_error:
-            result["cleanup_error"] = str(cleanup_error)
+        if database_created:
+            try:
+                run_checked(["psql", "--dbname", args.admin_url, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'], cwd=ROOT, log=args.artifact_dir / "drop-database.log")
+            except Exception as cleanup_error:
+                result["cleanup_error"] = str(cleanup_error)
+                result["status"] = "failed"
+                exit_code = 1
         if candidate_before is not None:
             candidate_after = mixed_generation_candidate_identity()
             (args.artifact_dir / "candidate-identity-after.json").write_text(json.dumps(candidate_after, indent=2, sort_keys=True) + "\n")

@@ -1,6 +1,7 @@
 package dev.goquick.sqlitenow.oversqlite.mixedgeneration
 
 import androidx.sqlite.async.step
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import dev.goquick.sqlitenow.core.SqliteNowDatabase
 import dev.goquick.sqlitenow.core.sqlite.use
 import dev.goquick.sqlitenow.oversqlite.AttachResult
@@ -269,8 +270,8 @@ class MixedGenerationJvmTest {
             f.kmp.execSQL("UPDATE people SET name='A1' WHERE id='$PERSON_ID'")
             f.closeKmp()
 
-            val interrupted = f.startKmp("push", "after_commit_reply")
-            interrupted.awaitBoundary("committed_before_reply")
+            val interrupted = f.startKmp("push", "after_push_reply")
+            interrupted.awaitBoundary("applied_before_reply")
             f.rawKmpExec("UPDATE people SET name='A2' WHERE id='$PERSON_ID'")
             interrupted.crash()
 
@@ -642,19 +643,16 @@ class MixedGenerationJvmTest {
                         "MIXED_GENERATION_KMP_USER" to userId,
                         "MIXED_GENERATION_KMP_GENERATION" to kmpGeneration().toString(),
                     ) + (sql?.let { mapOf("MIXED_GENERATION_KMP_SQL" to it) } ?: emptyMap()) +
-                        (maxPushRows?.let { mapOf("MIXED_GENERATION_KMP_UPLOAD_LIMIT" to it.toString()) } ?: emptyMap()),
+                        (maxPushRows?.let { mapOf("MIXED_GENERATION_KMP_MAX_PUSH_ROWS" to it.toString()) } ?: emptyMap()),
                 )
             }.start()
             return KmpProcess(process).also(kmpProcesses::add)
         }
 
-        fun rawKmpExec(sql: String) {
-            val process = ProcessBuilder("sqlite3", directory.resolve("kmp.sqlite3").toString(), sql)
-                .redirectErrorStream(true)
-                .start()
-            val output = process.inputStream.bufferedReader().readText()
-            check(process.waitFor(30, TimeUnit.SECONDS)) { "raw KMP SQLite edit timed out" }
-            check(process.exitValue() == 0) { "raw KMP SQLite edit failed: $output" }
+        suspend fun rawKmpExec(sql: String) {
+            BundledSQLiteDriver().open(directory.resolve("kmp.sqlite3").toString()).use { connection ->
+                connection.prepare(sql).use { statement -> statement.step() }
+            }
         }
 
         suspend fun closeKmp() {

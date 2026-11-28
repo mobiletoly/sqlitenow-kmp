@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "required_postgresql_major": 16,
+  "required_postgresql_major": 17,
   "required_rows": 24,
   "pairings": ["go-g1-kmp-g2", "kmp-g1-go-g2"],
   "rows": [

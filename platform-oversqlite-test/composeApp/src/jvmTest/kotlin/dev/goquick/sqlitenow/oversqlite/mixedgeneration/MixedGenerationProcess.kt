@@ -112,7 +112,7 @@ fun main() = runBlocking {
         val failure = result.exceptionOrNull()
         if (fault == "interrupt_pull" || fault == "block_upload") {
             check(failure?.javaClass?.simpleName == "TransientRetryExhaustedException") {
-                "expected typed transient retry exhaustion, got ${failure?.stackTraceToString()}"
+                "expected typed transient retry exhaustion for $action after ${attempts.get()} injected failures, got ${failure?.stackTraceToString()}"
             }
             println("MIXED_GENERATION:typed_failure=${failure::class.qualifiedName};attempts=${attempts.get()}")
             System.out.flush()
@@ -159,7 +159,8 @@ private class GenerationFaultProxy(
             val isPush = exchange.requestMethod == "POST" && path == "/sync/push"
             val isSnapshotPage = exchange.requestMethod == "GET" && path.startsWith("/sync/snapshot-sessions/")
             when {
-                fault == "block_upload" && isPush -> {
+                fault == "block_upload" && exchange.requestMethod == "POST" &&
+                    (isPush || path == "/sync/push-outcomes/resolve") -> {
                     attempts.incrementAndGet()
                     exchange.close()
                     return
