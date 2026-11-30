@@ -1,0 +1,33 @@
+{
+    "manifestVersion": 1,
+    "sqliteNowVersion": "0.21.0",
+    "compilerBinaryTargetName": "SQLiteNowCompiler",
+    "compilerArtifactUrl": "https://github.com/mobiletoly/sqlitenow-kmp/releases/download/v0.21.0/SQLiteNowCompiler-0.21.0.artifactbundle.zip",
+    "compilerArtifactChecksum": "54df100e721ec1a54505d4960c9b888d3b7b0cca2603b6a8d2126d0087d46fee",
+    "runtimeArtifacts": {
+        "core": {
+            "kind": "remoteZip",
+            "url": "https://github.com/mobiletoly/sqlitenow-kmp/releases/download/v0.21.0/SQLiteNowCoreRuntime-0.21.0.xcframework.zip",
+            "checksum": "56f9acaf3b44597721ab21a9783d292dc6fd9b92064e1a567818d2269af3ba73",
+            "sqliteNowVersion": "0.21.0",
+            "runtimeModuleName": "SQLiteNowCoreRuntime"
+        },
+        "sync": {
+            "kind": "remoteZip",
+            "url": "https://github.com/mobiletoly/sqlitenow-kmp/releases/download/v0.21.0/SQLiteNowSyncRuntime-0.21.0.xcframework.zip",
+            "checksum": "0e53d408e3510df73f8c1736f130ec3d3fa353bdc03ff3a397f9a019ba691e03",
+            "sqliteNowVersion": "0.21.0",
+            "runtimeModuleName": "SQLiteNowSyncRuntime"
+        }
+    },
+    "sqliteNowPackage": {
+        "kind": "remoteExact",
+        "packageIdentity": "sqlitenow-kmp",
+        "url": "https://github.com/mobiletoly/sqlitenow-kmp.git",
+        "version": "0.21.0",
+        "coreRuntimeProduct": "SQLiteNowCoreRuntime",
+        "syncRuntimeProduct": "SQLiteNowSyncRuntime",
+        "coreSupportProduct": "SQLiteNowCoreSupport",
+        "syncSupportProduct": "SQLiteNowSyncSupport"
+    }
+}
