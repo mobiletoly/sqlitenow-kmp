@@ -11,7 +11,15 @@ export SQLITENOW_MAVEN_STAGING="$PWD/build/qualified-maven"
 # The cutover's existing package was built and consumer-tested before integration.
 # Bind every product/build input as well as both independently verified files.
 inputs=$(git ls-tree -rz HEAD -- gradle gradlew gradle.properties settings.gradle.kts build.gradle.kts library-core library-oversqlite sqlitenow-compiler sqlitenow-gradle-plugin swift scripts tools/release_artifacts.py | shasum -a 256 | cut -d' ' -f1)
+host=macos-26
 if [[ "$version" == 0.21.0 && "$inputs" == 615c3a4618f603d33600beb5283572adf75dde73b28ca15e3b7c2f798e0a2f18 ]]; then
+  host=ubuntu-latest
+fi
+if [[ "${1:-}" == --runner ]]; then
+  echo "$host"
+  exit 0
+fi
+if [[ "$host" == ubuntu-latest ]]; then
   gh release download prepared-v0.21.0 -p release.tar -p qualification.json -D "$packet"
   (cd "$packet" && shasum -a 256 -c <<'DIGESTS'
 0502d69ea9785a9438b155c22accaa3372940724a432b19f5b0a732b201536d9  release.tar

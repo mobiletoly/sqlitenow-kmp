@@ -4,8 +4,19 @@ permissions:
   contents: read
 
 jobs:
+  runner:
+    runs-on: ubuntu-latest
+    outputs:
+      host: ${{ steps.select.outputs.host }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: select
+        run: |
+          host=$(bash tools/prepare_release.sh --runner)
+          echo "host=$host" >> "$GITHUB_OUTPUT"
   package:
-    runs-on: macos-26
+    needs: runner
+    runs-on: ${{ needs.runner.outputs.host }}
     steps:
       - uses: actions/checkout@v7
       - name: Select unpublished release version

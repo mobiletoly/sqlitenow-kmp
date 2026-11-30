@@ -1,10 +1,5 @@
 # Proportionate Oversqlite validation
 
-## Release selection
-
-Starting with SQLiteNow 0.21.0, use the [release procedure](../HOW_TO_PUBLISH.md) for publication. Main CI and affected compatibility checks decide readiness. For the 0.21.0 cutover retain the pinned Go contract check, 24 mixed-generation cases on durable PostgreSQL 17.11 and the three returning-device journeys. Preserve results for matching inputs. An unresolved defect affecting shipped behavior blocks the candidate. The historical full-profile matrix and timing campaign remain available for deep qualification. Completing every historical receipt, changing the schedule, and proving a performance budget are outside the publication gate.
-
-
 This runbook defines the owner-authorized maintenance policy for SQLiteNow and
 Go-Oversync. Lane selection is manual and reviewer-confirmed. It does not accept a
 product candidate, replace independent review, or authorize delivery. The ignored
