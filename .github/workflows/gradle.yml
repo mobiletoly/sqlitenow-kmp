@@ -152,6 +152,8 @@ jobs:
 
   prepare-release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     uses: ./.github/workflows/prepare-release.yml
     secrets: inherit
 

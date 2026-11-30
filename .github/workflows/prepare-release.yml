@@ -15,10 +15,15 @@ jobs:
           host=$(bash tools/prepare_release.sh --runner)
           echo "host=$host" >> "$GITHUB_OUTPUT"
   package:
+    # GitHub requires repository write access to retrieve an unpublished draft.
+    permissions:
+      contents: write
     needs: runner
     runs-on: ${{ needs.runner.outputs.host }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Select unpublished release version
         id: version
         env:
