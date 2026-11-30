@@ -17,7 +17,7 @@ package dev.goquick.sqlitenow.oversqlite
 
 import dev.goquick.sqlitenow.core.SafeSQLiteConnection
 import dev.goquick.sqlitenow.core.TransactionMode
-import kotlinx.coroutines.delay
+import androidx.sqlite.async.step
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -35,21 +35,30 @@ internal class OversqlitePushWorkflow(
     private val sourceStateStore: OversqliteSourceStateStore,
     private val attachmentStateStore: OversqliteAttachmentStateStore,
     private val outboxStateStore: OversqliteOutboxStateStore,
+    private val conflictStateStore: OversqliteConflictStateStore,
     private val syncStateStore: OversqliteSyncStateStore,
     private val localStore: OversqliteLocalStore,
     private val bundleApplier: OversqliteBundleApplier,
     private val stageStore: OversqliteStageStore,
     private val applyExecutor: OversqliteApplyExecutor,
+    private val openingMutationAuthority: () -> OversqliteOpeningMutationAuthority?,
     private val json: Json,
     private val log: ((() -> String)) -> Unit,
 ) {
     private companion object {
         const val MAX_PUSH_CONFLICT_AUTO_RETRIES = 2
-        const val MAX_COMMITTED_BUNDLE_FETCH_ATTEMPTS = 6
-        const val INITIAL_COMMITTED_BUNDLE_FETCH_BACKOFF_MILLIS = 75L
-        const val MAX_COMMITTED_BUNDLE_FETCH_BACKOFF_MILLIS = 600L
-
+        // Covers what reading a response of up to 64 KiB admits (two 64 KiB pages plus 64 KiB of
+        // headroom) and the container shape of a few-row response (a one-row reply admits 228-327).
+        // The entries stay small enough that a one-row push, conflict included, keeps its buffer
+        // reservation under 512 entries. Larger responses grow as they are read.
+        const val typicalPushResponseBytes = 3L * 65536
+        const val typicalPushResponseEntries = 384L
     }
+
+    private val uploadJournal = OversqliteUploadJournal(db,config)
+
+    suspend fun acknowledgePending(state: RuntimeState) = syncDiagnosticWork("push.acknowledge") { uploadJournal.acknowledge(state,remoteApi); Unit }
+    suspend fun frozenMayResume(state: RuntimeState)=uploadJournal.frozenMayResume(state)
 
     private val replayExecutor = OversqlitePushReplayExecutor(
         syncStateStore = syncStateStore,
@@ -61,30 +70,55 @@ internal class OversqlitePushWorkflow(
         json = json,
         log = log,
     )
-    private val conflictExecutor = OversqliteConflictExecutor(localStore, syncStateStore, outboxStateStore)
+    private val conflictExecutor = OversqliteConflictExecutor(localStore, syncStateStore, outboxStateStore,
+        bundleApplier.survivors, OversqliteApplyLifecycle(db, config, localStore, bundleApplier.survivors, json),
+        OversqliteWorkspace(db, config))
 
     suspend fun pushPending(
         state: RuntimeState,
         allowCheckpointRecovery: Boolean = false,
+        beforeAttempt: suspend () -> Unit = {},
     ): PushWorkflowResult {
-		return pushPending(state, conflictRetryCount = 0, allowCheckpointRecovery = allowCheckpointRecovery)
+        return pushPending(state, conflictRetryCount = 0, allowCheckpointRecovery = allowCheckpointRecovery, beforeAttempt = beforeAttempt)
     }
 
     private suspend fun pushPending(
         state: RuntimeState,
         conflictRetryCount: Int,
         allowCheckpointRecovery: Boolean,
+        beforeAttempt: suspend () -> Unit,
     ): PushWorkflowResult {
-        if (attachmentStateStore.loadState().rebuildRequired && !allowCheckpointRecovery) {
+        acknowledgePending(state)
+        conflictStateStore.load()?.let { throw ConflictNeedsResolutionException(it.pending) }
+        conflictStateStore.applicationRejection()?.let { rejected ->
+            if(openingMutationAuthority()!=null) throw rejected
+            // An ordinary caller's next invocation is its existing retry action.
+            // Release policy-owned captures under the original guarded identity;
+            // the predecessor's protocol disposition and ack are already durable.
+            db.transaction(TransactionMode.IMMEDIATE) {
+                check(conflictStateStore.applicationRejection()!=null)
+                outboxStateStore.requeueRejectedIntent(config)
+                outboxStateStore.clearBundleAndRows()
+                conflictStateStore.clear()
+            }
+        }
+        if(attachmentStateStore.loadState().initializationReconnectRequired) throw ConnectRequiredException("pushPending(): initialization lease requires reconnect")
+        if (attachmentStateStore.loadState().rebuildRequired && !allowCheckpointRecovery && !frozenMayResume(state)) {
             throw RebuildRequiredException()
         }
+        beforeAttempt()
 
         val initialDirtyCount = syncStateStore.countDirtyRows()
         val initialOutboundCount = outboxStateStore.countRows()
         log {
             pushPendingStartDiagnostic(state, initialDirtyCount, initialOutboundCount)
         }
-        val snapshot = ensurePushOutboundSnapshot(state)
+        val workspace=OversqliteWorkspace(db,config)
+        val unit=applyUnit("push-buffers",0,state.sourceId)
+        val reservation=if(initialDirtyCount>0 || initialOutboundCount>0) PushBufferReservation(workspace,state,unit) else null
+        var primaryFailure: Throwable? = null
+        try {
+        val snapshot = syncDiagnosticWork("push.freeze") { ensurePushOutboundSnapshot(state,reservation) }
         if (snapshot.rows.isEmpty()) {
             log { "oversqlite pushPending no-op: no rows ready for upload" }
             return PushWorkflowResult(
@@ -92,26 +126,32 @@ internal class OversqlitePushWorkflow(
                 updatedTables = emptySet(),
             )
         }
+        val token=reservation?.ensure()
 
         log {
             "oversqlite pushPending snapshot sourceBundleId=${snapshot.sourceBundleId} " +
                 "rows=${snapshot.rows.size}"
         }
-        val committed = try {
-            if (snapshot.isRemoteCommitted) {
-                CommittedPushBundle(
-                    bundleSeq = snapshot.remoteBundleSeq,
-                    sourceId = state.sourceId,
-                    sourceBundleId = snapshot.sourceBundleId,
-					rowCount = snapshot.canonicalRows.size.toLong(),
-					bundleHash = snapshot.remoteBundleHash,
-					canonicalRequestHash = snapshot.canonicalRequestHash,
-                )
-            } else {
-                commitPushOutboundSnapshot(state, snapshot)
+        val result = try {
+            syncDiagnosticWork("push.exchange") { commitPushOutboundSnapshot(state, snapshot,token,reservation) }
+        } catch (_: PushOutcomeMismatchException) {
+            // The unused response allowance must not stay charged while the retained outcome settles.
+            val admitted = reservation?.admittedUpload
+            if (token != null && admitted != null) db.transaction(TransactionMode.IMMEDIATE) { workspace.trimInWriter(token, admitted) }
+            val recovered = recoverRetainedOutcome(state, snapshot, token)
+            db.reportExternalTableChanges(recovered.updatedTables)
+            return recovered
+        } catch (_: CancelledUploadOutcomeException) {
+            db.transaction(TransactionMode.IMMEDIATE) {
+                val journal=checkNotNull(loadUploadJournal(db));uploadJournal.guard(state,journal)
+                syncStateStore.requeueSnapshotRows(snapshot)
+                outboxStateStore.clearBundleAndRows(terminalDisposition=true)
             }
+            acknowledgePending(state)
+            return PushWorkflowResult(PushOutcome.NO_CHANGE,emptySet())
         } catch (e: PushConflictException) {
-            val updatedTables = resolvePushConflict(state, snapshot, e)
+            val updatedTables = syncDiagnosticWork("push.conflict_resolution") { resolvePushConflict(state, snapshot, e, checkNotNull(token)) }
+            db.reportExternalTableChanges(updatedTables)
             val remainingDirtyCount = syncStateStore.countDirtyRows()
             if (remainingDirtyCount == 0L) {
                 return PushWorkflowResult(
@@ -122,57 +162,209 @@ internal class OversqlitePushWorkflow(
             if (conflictRetryCount >= MAX_PUSH_CONFLICT_AUTO_RETRIES) {
                 throw PushConflictRetryExhaustedException(
                     retryCount = MAX_PUSH_CONFLICT_AUTO_RETRIES,
-                    remainingDirtyCount = saturatingLegacyCount(remainingDirtyCount),
+                    remainingDirtyCount = remainingDirtyCount,
                 )
             }
             val retryResult = pushPending(
                 state,
                 conflictRetryCount = conflictRetryCount + 1,
                 allowCheckpointRecovery = allowCheckpointRecovery,
+                beforeAttempt = beforeAttempt,
             )
             return PushWorkflowResult(
                 outcome = retryResult.outcome,
                 updatedTables = updatedTables + retryResult.updatedTables,
+                confirmedBundles = retryResult.confirmedBundles,
             )
         }
 
         log {
-            "oversqlite pushPending committed bundleSeq=${committed.bundleSeq} rowCount=${committed.rowCount} " +
-                "sourceBundleId=${committed.sourceBundleId}"
+            "oversqlite pushPending committed bundleSeq=${result.committed.bundleSeq} " +
+                "rowCount=${result.committed.rowCount} sourceBundleId=${result.committed.sourceBundleId}"
         }
-        val committedRows = fetchCommittedPushBundle(state, snapshot, committed)
-        persistRemoteCommitAcknowledgement(state, snapshot, committed)
-        val updatedTables = applyExecutor.inApplyModeTransaction(state) { statementCache ->
+        stageStore.recordConfirmedBundle(state.sourceId,result.committed.sourceBundleId)
+        // This buffer owner survives continuation. Decision copies reuse its
+        // captured base instead of adding a preceding slice's temporary charge.
+        val decisionReservationBase = token?.let { workspace.reserved(it) }
+        val decisionContinuation = ReplayDecisionContinuation()
+        val updatedTables = try { applyExecutor.inApplyModeTransaction(state) { statementCache ->
+            openingMutationAuthority()?.beforeMutation(
+                OversqliteOpeningMutationKind.APPLY_PUSH_RESPONSE,
+            )
             replayExecutor.applyCommittedBundle(
                 state = state,
                 uploadedRows = snapshot.rows,
-                committedRows = committedRows,
-                committed = committed,
+                committedRows = result.rows,
+                committed = result.committed,
                 statementCache = statementCache,
+                reservationToken=token,
+                reservationBase=decisionReservationBase,
+                decisionContinuation=decisionContinuation,
             )
-        }
+        } } finally { decisionContinuation.clear() }
+        acknowledgeAndRelease(state, reservation)
+        db.reportExternalTableChanges(updatedTables)
         log { "oversqlite pushPending finished updatedTables=$updatedTables" }
         return PushWorkflowResult(
             outcome = PushOutcome.COMMITTED,
             updatedTables = updatedTables,
+            confirmedBundles = setOf(state.sourceId to result.committed.sourceBundleId),
         )
+        } catch (failure: Throwable) {
+            primaryFailure=failure
+            throw failure
+        } finally {
+            val token=reservation?.takeUnless { it.releasedAtAcknowledgement }?.token
+            if(token!=null) try { workspace.release(token) } catch(cleanup: Throwable) {
+                if(primaryFailure!=null) primaryFailure.addSuppressed(cleanup) else throw cleanup
+            }
+        }
     }
 
-    private suspend fun ensurePushOutboundSnapshot(state: RuntimeState): PushOutboundSnapshot {
+    /**
+     * The push-buffer reservation, created in the first writer transaction that needs it so that
+     * it commits with planning and freeze instead of alone. A writer that rolls back takes the
+     * reservation with it; the next use creates it again.
+     */
+    private class PushBufferReservation(
+        private val workspace: OversqliteWorkspace,
+        private val state: RuntimeState,
+        val unit: String,
+    ) {
+        var token: String? = null; private set
+        var uploadCharge: FrozenUploadCharge? = null
+        /** While the freeze-time charge is in use: request plus response buffers actually admitted, without the allowance. */
+        var admittedUpload: WorkspaceCharge? = null
+        var releasedAtAcknowledgement = false
+
+        suspend fun ensureInWriter(): String = liveToken() ?: workspace.reserveInWriter(state,unit,initialCharge).also { token=it }
+
+        suspend fun ensure(): String = liveToken() ?: workspace.reserve(state,unit,initialCharge).also { token=it }
+
+        private suspend fun liveToken(): String? = token?.takeIf { workspace.isLive(it) }
+
+        companion object { val initialCharge = WorkspaceCharge(64,256*1024) }
+    }
+
+    /** The upload buffers charged in the freeze's writer, for the frozen request of that size. */
+    private class FrozenUploadCharge(val sourceBundleId: Long, val requestBytes: Long, val base: WorkspaceCharge)
+
+    /** Acknowledges a settled upload and releases this push's buffers in the same writer transaction. */
+    private suspend fun acknowledgeAndRelease(state: RuntimeState, reservation: PushBufferReservation?) =
+        syncDiagnosticWork("push.acknowledge") {
+            val token = reservation?.token
+            val committed = uploadJournal.acknowledge(state, remoteApi) {
+                if (token != null) OversqliteWorkspace(db, config).releaseInWriter(token)
+            }
+            if (committed && reservation != null && token != null) reservation.releasedAtAcknowledgement = true
+        }
+
+    suspend fun pendingConflict(): PendingConflict? = conflictStateStore.load()?.pending
+
+    suspend fun completePushPlanCleanup() = stageStore.clearPushPlanForLifecycle(onlyInvalid=true)
+
+    suspend fun retryConflict(state: RuntimeState,selected: PendingConflict) {
+        val captured=loadPersistedOutboxSnapshot(state,outboxStateStore.loadBundleState())
+        db.transaction(TransactionMode.IMMEDIATE) {
+            val openingRecord = openingMutationAuthority()?.beforeMutation(
+                OversqliteOpeningMutationKind.RETRY_CONFLICT,
+            )
+            conflictStateStore.requireCurrent(selected)
+            requireMatchingPendingOutbox(selected)
+            syncStateStore.requeueSnapshotRows(captured)
+            outboxStateStore.clearBundleAndRows()
+            conflictStateStore.clear()
+            if (openingRecord != null) {
+                openingMutationAuthority()?.completeConflictDecision(openingRecord)
+            }
+        }
+    }
+
+    suspend fun resolveConflict(state: RuntimeState, selected: PendingConflict, result: MergeResult): Set<String> {
+        require(result != MergeResult.DeferConflict) { "resolveConflict requires an explicit resolution" }
+        conflictStateStore.requireCurrentIdentity(selected)
+        val workspace = OversqliteWorkspace(db, config)
+        val token = workspace.reserve(state, applyUnit("conflict-buffers", selected.sourceBundleId, selected.canonicalRequestHash), WorkspaceCharge(64, 256*1024))
+        var primaryFailure: Throwable? = null
+        try {
+        val stored = conflictStateStore.requireCurrent(selected)
+        val snapshot = loadPersistedOutboxSnapshot(state, outboxStateStore.loadBundleState(), token)
+        val row = requireMatchingConflictRow(snapshot, stored.details)
+        validateAuthoritativeConflictRow(state, stored.details)
+        val localPayload = parseDirtyRowPayloadAsObject(row)
+        val expectedColumns = if (result is MergeResult.KeepMerged) {
+            tableInfoCache.get(db, stored.details.table).columnNamesLower.toSet()
+        } else emptySet()
+        val decision = buildConflictPlanDecision(selected.conflict, result, localPayload, expectedColumns)
+        if (decision is ConflictPlanDecision.Invalid) {
+            throw InvalidConflictResolutionException(selected.conflict, result, decision.message)
+        }
+        val reservationBase = workspace.reserved(token)
+        return applyExecutor.inApplyModeTransaction(state) { statementCache ->
+            val openingRecord = openingMutationAuthority()?.beforeMutation(
+                OversqliteOpeningMutationKind.RESOLVE_CONFLICT,
+            )
+            conflictStateStore.requireCurrent(selected)
+            requireMatchingPendingOutbox(selected)
+            val updated = conflictExecutor.applyConflictResolutionPlan(
+                state, snapshot, row, stored.details.table,
+                (decision as ConflictPlanDecision.Apply).plan, statementCache, token, reservationBase,
+            )
+            conflictStateStore.clear()
+            if (openingRecord != null) {
+                openingMutationAuthority()?.completeConflictDecision(openingRecord)
+            }
+            updated
+        }
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
+        } finally {
+            try { workspace.release(token) } catch (cleanup: Throwable) {
+                if (primaryFailure == null) throw cleanup
+                attachSuppressedOnce(primaryFailure, cleanup)
+            }
+        }
+    }
+
+    private suspend fun requireMatchingPendingOutbox(selected: PendingConflict) {
+        val outbox = outboxStateStore.loadBundleState()
+        if (outbox.state != outboxStateRejected || outbox.sourceId != selected.sourceId ||
+            outbox.sourceBundleId != selected.sourceBundleId ||
+            outbox.canonicalRequestHash != selected.canonicalRequestHash
+        ) throw StaleConflictResolutionException()
+    }
+
+    private suspend fun ensurePushOutboundSnapshot(state: RuntimeState, reservation: PushBufferReservation?): PushOutboundSnapshot =
+        stageStore.completeWorkPhase("outbox freeze") { ensurePushOutboundSnapshotSlice(state, reservation) }
+
+    private suspend fun ensurePushOutboundSnapshotSlice(state: RuntimeState, reservation: PushBufferReservation?): PushOutboundSnapshot {
         val outboxState = outboxStateStore.loadBundleState()
         if (outboxState.state != outboxStateNone) {
-            val existing = loadPersistedOutboxSnapshot(state, outboxState)
+            val existing = loadPersistedOutboxSnapshot(state, outboxState,reservation?.ensure())
             log {
                 "oversqlite reusing frozen outbound snapshot sourceBundleId=${existing.sourceBundleId} rows=${existing.rows.size}"
             }
             return existing
         }
 
-        val prepared = stageStore.preparePush(state, sourceStateStore.loadNextSourceBundleId(state.sourceId))
-        log {
-            "oversqlite collectDirtyRows prepared=${prepared.rows.size} noOps=${prepared.discardedRows.size}"
+        // The final planning group freezes in its own writer when it can, so reservation,
+        // planning, freeze, upload buffers and plan cleanup reach storage in one commit.
+        val writerSteps = OversqliteStageStore.PushPlanWriterSteps(
+            beforePlanning = { reservation?.ensureInWriter() },
+            freeze = { plan -> freezeAndChargeUploadInWriter(state, plan, reservation) },
+        )
+        val plan=stageStore.preparePushPlan(state, writerSteps)
+        // A freeze rolled back to its savepoint left no upload charge behind.
+        if (writerSteps.frozen == null) reservation?.uploadCharge = null
+        val frozen = writerSteps.frozen ?: db.transaction(TransactionMode.IMMEDIATE) {
+            val reservationToken = reservation?.ensureInWriter()
+            val currentOutbox = outboxStateStore.loadBundleState()
+            if (currentOutbox.state != outboxStateNone)
+                return@transaction loadPersistedOutboxSnapshot(state,currentOutbox,reservationToken)
+            if (plan == null) return@transaction PushOutboundSnapshot(0,emptyList(),emptyList(),"")
+            freezeInWriter(state, plan, reservationToken)
         }
-        val frozen = persistPreparedOutboxSnapshot(state, prepared)
         if (frozen.rows.isNotEmpty()) {
             log {
                 "oversqlite froze outbound snapshot sourceBundleId=${frozen.sourceBundleId} rows=${frozen.rows.size}"
@@ -181,63 +373,211 @@ internal class OversqlitePushWorkflow(
         return frozen
     }
 
-    private suspend fun commitPushOutboundSnapshot(
-        state: RuntimeState,
-        snapshot: PushOutboundSnapshot,
-    ): CommittedPushBundle {
-        require(snapshot.canonicalRows.isNotEmpty()) { "outbound push snapshot is empty" }
-
-        val createResponse = remoteApi.createPushSession(
-            sourceBundleId = snapshot.sourceBundleId,
-            plannedRowCount = snapshot.canonicalRows.size.toLong(),
-            canonicalRequestHash = snapshot.canonicalRequestHash,
-            sourceId = state.sourceId,
-            initializationId = state.pendingInitializationId.ifEmpty { null },
+    private suspend fun freezeInWriter(state: RuntimeState, plan: PushPlan, reservationToken: String?): PushOutboundSnapshot {
+        openingMutationAuthority()?.beforeMutation(
+            OversqliteOpeningMutationKind.FREEZE_OUTBOUND,
         )
-        return when (createResponse.status) {
-            "already_committed" -> committedPushBundleFromCreateResponse(
-                createResponse,
-                state.sourceId,
-                snapshot.sourceBundleId,
-            )
-            "staging" -> {
-                val pushId = requireValidOversqliteSessionToken(createResponse.pushId)
-                try {
-                    val chunkSize = pushChunkRows()
-                    var start = 0
-                    while (start < snapshot.canonicalRows.size) {
-                        val end = minOf(start + chunkSize, snapshot.canonicalRows.size)
-                        val chunkResponse = remoteApi.uploadPushChunk(
-                            pushId = pushId,
-                            sourceId = state.sourceId,
-                            request = PushSessionChunkRequest(
-                                startRowOrdinal = start.toLong(),
-                                rows = buildPushRequestRows(snapshot.canonicalRows.subList(start, end)),
-                            ),
-                        )
-                        if (chunkResponse.pushId != pushId) {
-                            throw RemoteResponseSemanticException("push chunk request")
-                        }
-                        require(chunkResponse.nextExpectedRowOrdinal == end.toLong()) {
-                            "push chunk response next_expected_row_ordinal ${chunkResponse.nextExpectedRowOrdinal} does not match expected $end"
-                        }
-                        start = end
-                    }
-                    val committed = committedPushBundleFromCommitResponse(
-                        remoteApi.commitPushSession(pushId, state.sourceId),
-                        state.sourceId,
-                        snapshot.sourceBundleId,
-                    )
-                    persistRemoteCommitAcknowledgement(state, snapshot, committed)
-                    committed
-                } catch (t: Throwable) {
-                    remoteApi.deletePushSessionBestEffort(pushId, state.sourceId)
-                    throw t
-                }
+        val prepared = stageStore.preparePush(
+            state,
+            plan,
+            reservationToken,
+        )
+        return persistPreparedOutboxSnapshot(state, prepared)
+    }
+
+    /**
+     * The freeze, plus what would otherwise commit on its own before and after the upload: the
+     * request buffers, an allowance for a typical response when it fits, and the first cleanup
+     * batch of the plan the freeze invalidated. Any failure rolls all of it back to the planning
+     * savepoint, and the separate freeze then runs exactly as before.
+     */
+    private suspend fun freezeAndChargeUploadInWriter(
+        state: RuntimeState, plan: PushPlan, reservation: PushBufferReservation?,
+    ): PushOutboundSnapshot {
+        val token = reservation?.ensureInWriter()
+        val frozen = freezeInWriter(state, plan, token)
+        if (reservation != null && token != null && frozen.rows.isNotEmpty()) {
+            val workspace = OversqliteWorkspace(db, config)
+            val requestBytes = checkNotNull(loadUploadJournal(db)) { "missing frozen upload journal" }.requestBytes
+            val base = workspace.add(reservation.unit, workspace.reserved(token), WorkspaceCharge(1, 2*requestBytes))
+            workspace.resizeInWriter(state, token, base)
+            try {
+                workspace.resizeInWriter(state, token, workspace.add(reservation.unit, base,
+                    WorkspaceCharge(typicalPushResponseEntries, workspace.scale(reservation.unit, typicalPushResponseBytes, 64))))
+            } catch (_: SyncWorkspaceLimitException) {
+                // No room for the allowance: each response buffer is charged when it is read, as before.
             }
-            else -> error("unexpected push session status ${createResponse.status}")
+            reservation.uploadCharge = FrozenUploadCharge(frozen.sourceBundleId, requestBytes, base)
+        }
+        stageStore.clearFrozenPushPlanInWriter()
+        return frozen
+    }
+
+    private suspend fun commitPushOutboundSnapshot(
+        state: RuntimeState,snapshot: PushOutboundSnapshot,reservationToken: String?,reservation: PushBufferReservation?,
+    ): PushCommitResult {
+        val uploadCharge=reservation?.uploadCharge
+        require(snapshot.canonicalRows.isNotEmpty()) { "outbound push snapshot is empty" }
+        val journal=checkNotNull(loadUploadJournal(db)) { "missing frozen upload journal" }
+        uploadJournal.guard(state,journal)
+        val binding=journal.binding.operation
+        val generation=checkNotNull(state.validated.generation)
+        val outbox=outboxStateStore.loadBundleState()
+        // A journal durably rebound to a retained outcome holds evidence for the server's earlier
+        // request, never for these frozen rows: continue the interrupted lost-freeze recovery.
+        if(journal.phase=="frozen" && journal.outcomeBytes>0 && outbox.state==outboxStatePrepared &&
+            outbox.sourceId==binding.sourceId && outbox.sourceBundleId==binding.sourceBundleId &&
+            outbox.canonicalRequestHash!=binding.canonicalRequestHash) throw PushOutcomeMismatchException(binding)
+        check(journal.phase=="frozen" && outbox.state==outboxStatePrepared && outbox.sourceId==binding.sourceId &&
+            outbox.sourceBundleId==binding.sourceBundleId && snapshot.sourceBundleId==binding.sourceBundleId &&
+            outbox.canonicalRequestHash==binding.canonicalRequestHash && outbox.rowCount==snapshot.rows.size.toLong()) { "frozen upload ownership changed" }
+        check(generation.id==binding.generationId && generation.fingerprint==binding.generationFingerprint)
+        val workspace=OversqliteWorkspace(db,config)
+        val unit=applyUnit("push-buffers",0,state.sourceId)
+        // Request buffers charged in the freeze's writer are used only while the live reservation
+        // still covers them; otherwise they are charged here, as for a resumed upload.
+        val charged=uploadCharge?.takeIf { charge -> reservationToken!=null && charge.sourceBundleId==snapshot.sourceBundleId &&
+            charge.requestBytes==journal.requestBytes && workspace.reserved(reservationToken).let {
+                it.entries>=charge.base.entries && it.bytes>=charge.base.bytes } }
+        val base=charged?.base ?: workspace.add(unit,reservationToken?.let { workspace.reserved(it) } ?: WorkspaceCharge(),WorkspaceCharge(1,2*journal.requestBytes))
+        if(reservationToken!=null && charged==null) workspace.resize(state,reservationToken,base)
+        val frozenBody=uploadJournal.requestBody(state,journal)
+        val admitBuffers=httpBufferAdmission(state,reservationToken,workspace,unit,base)
+        // With the freeze-time charge, remember what the buffers really need so the outcome's writer
+        // can give back the unused allowance: settlement then sees the same charge as without it.
+        if(charged!=null) reservation.admittedUpload=base
+        val admit: suspend (Long,Long)->Unit = { bytes,entries ->
+            admitBuffers(bytes,entries)
+            reservation?.admittedUpload?.let { held ->
+                val need=workspace.add(unit,base,WorkspaceCharge(entries,workspace.scale(unit,bytes,64)))
+                reservation.admittedUpload=WorkspaceCharge(maxOf(held.entries,need.entries),maxOf(held.bytes,need.bytes))
+            }
+        }
+        val reply=if(journal.outcomeBytes>0) {
+            admit(2*journal.outcomeBytes+65536,32)
+            remoteApi.decodeUploadOutcome(uploadJournal.outcomeBody(),binding,generation).also {
+                check(it.outcome.outcomeHash==journal.outcomeHash) { "retained outcome hash changed" }
+            }
+        } else remoteApi.dispatchFrozenUpload(binding,generation,frozenBody,snapshot.fresh,
+            state.admittedContract.limits.maxPushDecodedBytes,state.admittedContract.limits.maxPushOutcomeDecodedBytes,admit)
+        val conflict=reply.outcome.rejection?.conflict?.let(::localOutcomeConflict)
+        if(conflict!=null) {
+            validatePushConflictDetails(conflict)
+            requireMatchingConflictRow(snapshot,conflict)
+            validateAuthoritativeConflictRow(state,conflict)
+        }
+        val decoded=decodeCommittedRows(state,reply.rows)
+        if(reply.outcome.committed!=null) replayExecutor.requireCommittedEffectCoverage(snapshot.rows,decoded)
+        if(journal.outcomeBytes==0L) uploadJournal.persistOutcome(state,journal,reply) {
+            val admitted=reservation?.admittedUpload
+            if(reservationToken!=null && admitted!=null) workspace.trimInWriter(reservationToken,admitted)
+        }
+        when(reply.outcome.status) {
+            "cancelled" -> throw CancelledUploadOutcomeException()
+            "rejected" -> {
+                if(conflict!=null) throw PushConflictException("",PushConflictResponse("push_conflict","",conflict),io.ktor.http.HttpStatusCode.OK)
+                val code=checkNotNull(reply.outcome.rejection).code
+                db.transaction(TransactionMode.IMMEDIATE) {
+                    uploadJournal.guard(state,checkNotNull(loadUploadJournal(db)))
+                    conflictStateStore.preserveApplicationRejection(state,snapshot,code)
+                    outboxStateStore.retainRejected()
+                }
+                acknowledgePending(state)
+                throw terminalRejectionException(code,generation.id.toLong())
+            }
+        }
+        val effect=checkNotNull(reply.outcome.committed)
+        return PushCommitResult(CommittedPushBundle(effect.bundleSeq,snapshot.sourceBundleId,effect.rowCount,effect.bundleHash),decoded)
+    }
+
+    private fun httpBufferAdmission(state: RuntimeState,reservationToken: String?,workspace: OversqliteWorkspace,
+        unit: String,base: WorkspaceCharge): suspend (Long,Long)->Unit = {bytes,entries ->
+        stageStore.completeWorkPhase("HTTP buffer admission") {
+            if(reservationToken!=null) workspace.resize(state,reservationToken,workspace.add(unit,base,WorkspaceCharge(entries,workspace.scale(unit,bytes,64))))
+            stageStore.chargeBufferWork(unit,16)
         }
     }
+
+    /**
+     * Lost-freeze recovery. The frozen request was never admitted: an earlier freeze at this
+     * sequence reached the server, but its local commit was lost. The retained outcome is this
+     * source's own authoritative evidence, so it settles through the shared final-state engine
+     * with no uploaded rows, while every frozen row stays local intent for the next sequence.
+     */
+    private suspend fun recoverRetainedOutcome(
+        state: RuntimeState,snapshot: PushOutboundSnapshot,reservationToken: String?,
+    ): PushWorkflowResult {
+        val journal=checkNotNull(loadUploadJournal(db)) { "missing frozen upload journal" }
+        uploadJournal.guard(state,journal)
+        val frozen=journal.binding.operation
+        val generation=checkNotNull(state.validated.generation)
+        val outbox=outboxStateStore.loadBundleState()
+        check(journal.phase=="frozen" && outbox.state==outboxStatePrepared && outbox.sourceId==frozen.sourceId &&
+            outbox.sourceBundleId==frozen.sourceBundleId && snapshot.sourceBundleId==frozen.sourceBundleId &&
+            outbox.rowCount==snapshot.rows.size.toLong()) { "frozen upload ownership changed" }
+        check(generation.id==frozen.generationId && generation.fingerprint==frozen.generationFingerprint)
+        val workspace=OversqliteWorkspace(db,config)
+        val unit=applyUnit("push-buffers",0,state.sourceId)
+        val admit=httpBufferAdmission(state,reservationToken,workspace,unit,
+            reservationToken?.let { workspace.reserved(it) } ?: WorkspaceCharge())
+        val reply=if(journal.outcomeBytes>0) {
+            // An interrupted attempt already rebound the journal; settle from the stored evidence.
+            admit(2*journal.outcomeBytes+65536,32)
+            remoteApi.decodeUploadOutcome(uploadJournal.outcomeBody(),frozen,generation).also {
+                check(it.outcome.outcomeHash==journal.outcomeHash) { "retained outcome hash changed" }
+            }
+        } else remoteApi.fetchRetainedOutcome(frozen,generation,
+            state.admittedContract.limits.maxPushOutcomeDecodedBytes,admit).also {
+            uploadJournal.rebindToRetainedOutcome(state,journal,it)
+        }
+        log { "oversqlite pushPending recovering retained outcome sourceBundleId=${frozen.sourceBundleId} status=${reply.outcome.status}" }
+        val effect=reply.outcome.committed
+        if(effect==null) {
+            // Rejected or cancelled evidence binds the lost request, not these rows: keep the
+            // frozen intent pending without invoking rejection policy for it.
+            db.transaction(TransactionMode.IMMEDIATE) {
+                uploadJournal.guard(state,checkNotNull(loadUploadJournal(db)))
+                syncStateStore.requeueSnapshotRows(snapshot)
+                outboxStateStore.clearBundleAndRows(terminalDisposition=true)
+            }
+            acknowledgePending(state)
+            return PushWorkflowResult(PushOutcome.NO_CHANGE,emptySet())
+        }
+        val decoded=decodeCommittedRows(state,reply.rows)
+        val committed=CommittedPushBundle(effect.bundleSeq,frozen.sourceBundleId,effect.rowCount,effect.bundleHash)
+        stageStore.recordConfirmedBundle(state.sourceId,committed.sourceBundleId)
+        val decisionReservationBase=reservationToken?.let { workspace.reserved(it) }
+        val decisionContinuation=ReplayDecisionContinuation()
+        val updatedTables=try { applyExecutor.inApplyModeTransaction(state) { statementCache ->
+            openingMutationAuthority()?.beforeMutation(
+                OversqliteOpeningMutationKind.APPLY_PUSH_RESPONSE,
+            )
+            uploadJournal.guard(state,checkNotNull(loadUploadJournal(db)))
+            // Idempotent across work slices: an existing dirty row keeps its newer op and payload.
+            syncStateStore.requeueSnapshotRows(snapshot,statementCache=statementCache)
+            replayExecutor.applyCommittedBundle(
+                state = state,
+                uploadedRows = emptyList(),
+                committedRows = decoded,
+                committed = committed,
+                statementCache = statementCache,
+                reservationToken=reservationToken,
+                reservationBase=decisionReservationBase,
+                decisionContinuation=decisionContinuation,
+                satisfiedIntentAccepts=true,
+            )
+        } } finally { decisionContinuation.clear() }
+        acknowledgePending(state)
+        log { "oversqlite pushPending settled retained outcome bundleSeq=${committed.bundleSeq} updatedTables=$updatedTables" }
+        return PushWorkflowResult(
+            outcome = PushOutcome.COMMITTED,
+            updatedTables = updatedTables,
+            confirmedBundles = setOf(state.sourceId to committed.sourceBundleId),
+        )
+    }
+
+    private fun localOutcomeConflict(wire: PushConflictDetails): PushConflictDetails = wire.copy(
+        op=mapOf("i" to "INSERT","u" to "UPDATE","d" to "DELETE").getValue(wire.op))
 
     private suspend fun buildPushRequestRows(rows: List<OversqliteOutboxRow>): List<PushRequestRow> {
         return rows.map { dirty ->
@@ -252,77 +592,13 @@ internal class OversqlitePushWorkflow(
         }
     }
 
-    private suspend fun fetchCommittedPushBundle(
+    private suspend fun decodeCommittedRows(
         state: RuntimeState,
-        snapshot: PushOutboundSnapshot,
-        committed: CommittedPushBundle,
+        rows: List<BundleRow>,
     ): List<CommittedReplayRow> {
-        var afterRowOrdinal: Long? = null
-        var fetchedRowCount = 0L
-        val committedRows = mutableListOf<CommittedReplayRow>()
-        while (true) {
-            val chunk = fetchCommittedBundleChunkWithRetry(committed, afterRowOrdinal)
-            validateCommittedBundleRowsResponse(chunk, committed, afterRowOrdinal)
-            committedRows += decodeCommittedBundleChunkRows(state, chunk)
-            fetchedRowCount += chunk.rows.size
-            if (!chunk.hasMore) {
-                break
-            }
-            afterRowOrdinal = chunk.nextRowOrdinal
-        }
-
-        require(fetchedRowCount == committed.rowCount) {
-            "fetched committed bundle row count $fetchedRowCount does not match expected row_count ${committed.rowCount}"
-        }
-        val bundleHash = computeCommittedBundleHash(committedRows)
-        require(bundleHash == committed.bundleHash) {
-            "fetched committed bundle hash $bundleHash does not match expected ${committed.bundleHash}"
-        }
-		if (committed.canonicalRequestHash != snapshot.canonicalRequestHash) {
-            throw SourceSequenceMismatchException(
-                "committed canonical_request_hash ${committed.canonicalRequestHash} does not match prepared outbox hash ${snapshot.canonicalRequestHash}",
-            )
-		}
-        return committedRows
-    }
-
-    private suspend fun fetchCommittedBundleChunkWithRetry(
-        committed: CommittedPushBundle,
-        afterRowOrdinal: Long?,
-    ): CommittedBundleRowsResponse {
-        var attempt = 1
-        var backoffMillis = INITIAL_COMMITTED_BUNDLE_FETCH_BACKOFF_MILLIS
-        while (true) {
-            try {
-                return remoteApi.fetchCommittedBundleChunk(
-                    bundleSeq = committed.bundleSeq,
-                    sourceId = committed.sourceId,
-                    afterRowOrdinal = afterRowOrdinal,
-                    maxRows = committedBundleChunkRows(),
-                )
-            } catch (error: CommittedBundleNotFoundException) {
-                if (attempt >= MAX_COMMITTED_BUNDLE_FETCH_ATTEMPTS) {
-                    throw error
-                }
-                log {
-                    "oversqlite committed bundle not visible yet bundleSeq=${committed.bundleSeq} " +
-                        "afterRowOrdinal=${afterRowOrdinal ?: -1L} attempt=$attempt/$MAX_COMMITTED_BUNDLE_FETCH_ATTEMPTS " +
-                        "retryInMs=$backoffMillis"
-                }
-                delay(backoffMillis)
-                backoffMillis = minOf(backoffMillis * 2, MAX_COMMITTED_BUNDLE_FETCH_BACKOFF_MILLIS)
-                attempt++
-            }
-        }
-    }
-
-    private suspend fun decodeCommittedBundleChunkRows(
-        state: RuntimeState,
-        chunk: CommittedBundleRowsResponse,
-    ): List<CommittedReplayRow> {
-        return chunk.rows.map { row ->
-            require(row.schema == state.validated.schema) {
-                "committed bundle row schema ${row.schema} does not match client schema ${state.validated.schema}"
+        return rows.map { row ->
+            require(row.schema == state.validated.schemaForTable(row.table)) {
+                "committed bundle row schema ${row.schema} does not match client schema ${state.validated.schemaForTable(row.table)}"
             }
             validateBundleRow(row)
             val (keyJson, localPk) = localStore.bundleRowKeyToLocalKey(state, row.table, row.key)
@@ -339,35 +615,24 @@ internal class OversqlitePushWorkflow(
         }
     }
 
-    private fun computeCommittedBundleHash(rows: List<CommittedReplayRow>): String {
-        val logicalRows = rows.mapIndexed { index, row ->
-            buildJsonObject {
-				put("row_ordinal", JsonPrimitive(index.toString()))
-                put("schema", JsonPrimitive(row.schemaName))
-                put("table", JsonPrimitive(row.tableName))
-                put("key", syncKeyToJsonElement(row.wireKey))
-                put("op", JsonPrimitive(row.op))
-				put("row_version", JsonPrimitive(row.rowVersion.toString()))
-                put("payload", row.payload?.let { json.parseToJsonElement(it) } ?: JsonNull)
-            }
-        }
-        return sha256Hex(canonicalizeJsonElement(JsonArray(logicalRows)).encodeToByteArray())
-    }
-
     private suspend fun loadPersistedOutboxSnapshot(
         state: RuntimeState,
         outboxState: OversqliteOutboxBundleState,
+        reservationToken: String? = null,
+    ): PushOutboundSnapshot = stageStore.completeWorkPhase("outbox read") {
+        loadPersistedOutboxSnapshotSlice(state, outboxState, reservationToken)
+    }
+
+    private suspend fun loadPersistedOutboxSnapshotSlice(
+        state: RuntimeState,
+        outboxState: OversqliteOutboxBundleState,
+        reservationToken: String? = null,
     ): PushOutboundSnapshot {
         requireMatchingOutboxSourceId(outboxState.sourceId, state.sourceId)
-        if (outboxState.state == outboxStateCommittedRemote) {
-            require(outboxState.remoteBundleSeq > 0L) {
-                "committed_remote outbox is missing remote_bundle_seq"
-            }
-            require(outboxState.remoteBundleHash.isNotBlank()) {
-                "committed_remote outbox is missing remote_bundle_hash"
-            }
-        }
+        require(outboxState.state in setOf(outboxStatePrepared,outboxStateRejected)) { "invalid outbox ownership" }
+        if(reservationToken!=null) measurePersistedOutboxCopies(state,reservationToken)
         val outboxRows = outboxStateStore.loadRows()
+        for(row in outboxRows) localStore.validateHistoricalBase(row.tableName,row.baseRowVersion,row.base)
         require(outboxRows.isNotEmpty()) {
             "_sync_outbox_bundle state ${outboxState.state} exists without rows"
         }
@@ -377,7 +642,7 @@ internal class OversqlitePushWorkflow(
         require(outboxRows.size.toLong() == outboxState.rowCount) {
             "_sync_outbox_rows row count ${outboxRows.size} does not match _sync_outbox_bundle ${outboxState.rowCount}"
         }
-        val canonicalRequestHash = computeCanonicalRequestHash(outboxRows)
+        val canonicalRequestHash = computeCanonicalRequestHash(outboxRows, checkNotNull(state.validated.generation))
         require(canonicalRequestHash == outboxState.canonicalRequestHash) {
             "persisted canonical outbox hash $canonicalRequestHash does not match expected ${outboxState.canonicalRequestHash}"
         }
@@ -392,6 +657,7 @@ internal class OversqlitePushWorkflow(
                 op = row.op,
                 baseRowVersion = row.baseRowVersion,
                 localPayload = row.localPayload,
+                base = row.base,
                 dirtyOrdinal = row.rowOrdinal,
             )
         }
@@ -400,113 +666,133 @@ internal class OversqlitePushWorkflow(
             rows = rows,
             canonicalRows = outboxRows,
             canonicalRequestHash = canonicalRequestHash,
-            remoteBundleSeq = outboxState.remoteBundleSeq,
-            remoteBundleHash = outboxState.remoteBundleHash,
         )
+    }
+
+    private suspend fun measurePersistedOutboxCopies(state: RuntimeState, token: String) = db.transaction(TransactionMode.IMMEDIATE) {
+        val workspace=OversqliteWorkspace(db,config)
+        val unit=applyUnit("push-buffers",0,state.sourceId)
+        var cursor = -1L
+        var charge=WorkspaceCharge(64,256*1024)
+        while(true) {
+            stageStore.chargeBufferWork(unit,8)
+            val row=db.withPreparedStatement("""SELECT row_ordinal,2048+64*(length(CAST(COALESCE(local_payload,'') AS BLOB))+
+                length(CAST(COALESCE(wire_payload,'') AS BLOB))+length(CAST(COALESCE(base_payload,'') AS BLOB))+
+                length(CAST(base_provenance AS BLOB))+length(CAST(key_json AS BLOB))+length(CAST(wire_key_json AS BLOB)))
+                FROM _sync_outbox_rows WHERE row_ordinal>? ORDER BY row_ordinal LIMIT 1""") {
+                it.bindLong(1,cursor)
+                if(it.step()) it.getLong(0) to it.getLong(1) else null
+            } ?: break
+            cursor=row.first
+            charge=workspace.add(unit,charge,WorkspaceCharge(32,row.second))
+        }
+        workspace.resizeInWriter(state,token,charge)
     }
 
     private suspend fun persistPreparedOutboxSnapshot(
         state: RuntimeState,
         prepared: PreparedPush,
     ): PushOutboundSnapshot {
-        val canonicalRows = buildCanonicalOutboxRows(prepared.sourceBundleId, prepared.rows)
-        val canonicalRequestHash = canonicalRows.takeIf { it.isNotEmpty() }?.let(::computeCanonicalRequestHash) ?: ""
-        val allMovedRows = (prepared.rows.map { it.toRowRef() } + prepared.discardedRows).distinct()
-        db.transaction(TransactionMode.IMMEDIATE) {
-            db.withStatementCache { statementCache ->
-                outboxStateStore.clearBundleAndRows(statementCache)
-                if (canonicalRows.isNotEmpty()) {
-                    outboxStateStore.persistBundleState(
-                        state = OversqliteOutboxBundleState(
-                            state = outboxStatePrepared,
-                            sourceId = state.sourceId,
-                            sourceBundleId = prepared.sourceBundleId,
-                            initializationId = state.pendingInitializationId,
-                            canonicalRequestHash = canonicalRequestHash,
-                            rowCount = canonicalRows.size.toLong(),
-                        ),
-                        statementCache = statementCache,
-                    )
-                    outboxStateStore.appendRows(canonicalRows, statementCache)
-                }
-                for (row in allMovedRows) {
-                    syncStateStore.deleteDirtyRow(row.schemaName, row.tableName, row.keyJson, statementCache)
-                }
+        val canonicalRows = buildCanonicalOutboxRows(
+            state,
+            prepared.sourceBundleId,
+            prepared,
+            checkNotNull(state.validated.generation),
+        )
+        val selectedRows = prepared.rows.take(canonicalRows.size)
+        val canonicalRequestHash = canonicalRows.takeIf { it.isNotEmpty() }?.let { computeCanonicalRequestHash(it, checkNotNull(state.validated.generation)) } ?: ""
+        val allMovedRows = selectedRows.map { it.toRowRef() }
+        val snapshot=PushOutboundSnapshot(sourceBundleId=prepared.sourceBundleId,rows=selectedRows,canonicalRows=canonicalRows,canonicalRequestHash=canonicalRequestHash,fresh=true)
+        db.withStatementCache { statementCache ->
+            outboxStateStore.clearBundleAndRows(statementCache)
+            if (canonicalRows.isNotEmpty()) {
+                val body=remoteApi.encodePushBody(checkNotNull(state.validated.generation),snapshot.sourceBundleId,snapshot.canonicalRequestHash,state.pendingInitializationId.takeIf { it.isNotEmpty() },buildPushRequestRows(canonicalRows))
+                uploadJournal.freeze(state,snapshot,body)
+                outboxStateStore.persistBundleState(
+                    state = OversqliteOutboxBundleState(
+                        state = outboxStatePrepared,
+                        sourceId = state.sourceId,
+                        sourceBundleId = prepared.sourceBundleId,
+                        initializationId = state.pendingInitializationId,
+                        canonicalRequestHash = canonicalRequestHash,
+                        rowCount = canonicalRows.size.toLong(),
+                    ),
+                    statementCache = statementCache,
+                )
+                outboxStateStore.appendRows(canonicalRows, statementCache)
+            }
+            for (row in allMovedRows) {
+                syncStateStore.deleteDirtyRow(row.schemaName, row.tableName, row.keyJson, statementCache)
             }
         }
-        return PushOutboundSnapshot(
-            sourceBundleId = prepared.sourceBundleId,
-            rows = prepared.rows,
-            canonicalRows = canonicalRows,
-            canonicalRequestHash = canonicalRequestHash,
-        )
+        stageStore.invalidateFrozenPushPlan()
+        return snapshot
     }
 
     private suspend fun buildCanonicalOutboxRows(
-        sourceBundleId: Long,
-        rows: List<DirtyRowCapture>,
-    ): List<OversqliteOutboxRow> {
-        return rows.mapIndexed { index, row ->
-            val wirePayload = if (row.op == "DELETE") {
-                null
-            } else {
-                canonicalizeJsonElement(
-                    localStore.processPayloadForUpload(row.tableName, row.localPayload ?: ""),
-                )
-            }
-            OversqliteOutboxRow(
-                sourceBundleId = sourceBundleId,
-                rowOrdinal = index.toLong(),
-                schemaName = row.schemaName,
-                tableName = row.tableName,
-                keyJson = row.keyJson,
-                wireKeyJson = canonicalizeJsonElement(syncKeyToJsonElement(row.wireKey)),
-                op = row.op,
-                baseRowVersion = row.baseRowVersion,
-                localPayload = row.localPayload,
-                wirePayload = wirePayload,
-            )
-        }
-    }
-
-	private suspend fun persistRemoteCommitAcknowledgement(
         state: RuntimeState,
-        snapshot: PushOutboundSnapshot,
-        committed: CommittedPushBundle,
-	) {
-		if (committed.canonicalRequestHash != snapshot.canonicalRequestHash) {
-            throw SourceSequenceMismatchException(
-                "committed canonical_request_hash ${committed.canonicalRequestHash} does not match prepared outbox hash ${snapshot.canonicalRequestHash}",
-            )
-		}
-        outboxStateStore.persistBundleState(
-            OversqliteOutboxBundleState(
-                state = outboxStateCommittedRemote,
-                sourceId = state.sourceId,
-                sourceBundleId = snapshot.sourceBundleId,
-                initializationId = state.pendingInitializationId,
-                canonicalRequestHash = snapshot.canonicalRequestHash,
-                rowCount = snapshot.canonicalRows.size.toLong(),
-                remoteBundleHash = committed.bundleHash,
-                remoteBundleSeq = committed.bundleSeq,
-            ),
-        )
+        sourceBundleId: Long,
+        prepared: PreparedPush,
+        generation: SyncGeneration,
+    ): List<OversqliteOutboxRow> {
+        val rows=prepared.rows.mapIndexed { ordinal,row ->
+            val wirePayload=if(row.op=="DELETE") null else canonicalizeJsonElement(localStore.processPayloadForUpload(row.tableName,row.localPayload ?: ""))
+            OversqliteOutboxRow(sourceBundleId,ordinal.toLong(),row.schemaName,row.tableName,row.keyJson,
+                canonicalizeJsonElement(syncKeyToJsonElement(row.wireKey)),row.op,row.baseRowVersion,row.localPayload,wirePayload,row.base)
+        }
+        for(row in rows) {
+            val bytes=OversqliteCompactCodec.expandedRowDecodedBytes(row.toPushRequestRow())
+            if(bytes>state.admittedContract.limits.maxRowDecodedBytes) throw PushRowExceedsAdmittedLimitException(bytes,state.admittedContract.limits.maxRowDecodedBytes)
+        }
+        val hash=computeCanonicalRequestHash(rows,generation)
+        val bytes=compactPushRequestText(sourceBundleId,hash,state.pendingInitializationId.ifEmpty { null },rows,generation).encodeToByteArray().size.toLong()
+        check(bytes==prepared.decodedBytes && rows.size==prepared.rows.size) { "guarded push measurement disagrees with final encoding" }
+        check(rows.size<=state.admittedContract.limits.maxPushRows && bytes<=state.admittedContract.limits.maxPushDecodedBytes) { "guarded push exceeds hard request limits" }
+        return rows
     }
 
-    private fun computeCanonicalRequestHash(rows: List<OversqliteOutboxRow>): String {
-        val logicalRows = rows.map { row ->
-            buildJsonObject {
-				put("row_ordinal", JsonPrimitive(row.rowOrdinal.toString()))
-                put("schema", JsonPrimitive(row.schemaName))
-                put("table", JsonPrimitive(row.tableName))
-                put("key", syncKeyToJsonElement(parseWireKey(row.wireKeyJson)))
-                put("op", JsonPrimitive(row.op))
-				put("base_row_version", JsonPrimitive(row.baseRowVersion.toString()))
-                put("payload", row.wirePayload?.let { json.parseToJsonElement(it) } ?: JsonNull)
-            }
-        }
-        return sha256Hex(canonicalizeJsonElement(JsonArray(logicalRows)).encodeToByteArray())
+    private fun compactPushRequestText(
+        sourceBundleId: Long,
+        canonicalRequestHash: String,
+        initializationId: String?,
+        rows: List<OversqliteOutboxRow>,
+        generation: SyncGeneration,
+    ): String = canonicalizeJsonElement(buildJsonObject {
+        put("source_bundle_id", JsonPrimitive(sourceBundleId))
+        put("canonical_request_hash", JsonPrimitive(canonicalRequestHash))
+        initializationId?.let { put("initialization_id", JsonPrimitive(it)) }
+        put("rows", OversqliteCompactCodec.encodePushRows(generation, rows.map { it.toPushRequestRow() }))
+    })
+
+    private fun OversqliteOutboxRow.toPushRequestRow(): PushRequestRow = PushRequestRow(
+        schema = schemaName,
+        table = tableName,
+        key = parseWireKey(wireKeyJson),
+        op = op,
+        baseRowVersion = baseRowVersion,
+        payload = wirePayload?.let(json::parseToJsonElement),
+    )
+
+    private fun computeCanonicalRequestHash(rows: List<OversqliteOutboxRow>, generation: SyncGeneration): String =
+        sha256Hex(canonicalRequestText(rows, generation).encodeToByteArray())
+
+    private fun canonicalRequestRow(row: OversqliteOutboxRow): JsonObject = buildJsonObject {
+        put("row_ordinal", JsonPrimitive(row.rowOrdinal.toString()))
+        put("schema", JsonPrimitive(row.schemaName))
+        put("table", JsonPrimitive(row.tableName))
+        put("key", syncKeyToJsonElement(parseWireKey(row.wireKeyJson)))
+        put("op", JsonPrimitive(row.op))
+        put("base_row_version", JsonPrimitive(row.baseRowVersion.toString()))
+        put("payload", row.wirePayload?.let { json.parseToJsonElement(it) } ?: JsonNull)
     }
+
+    private fun canonicalRequestText(rows: List<OversqliteOutboxRow>, generation: SyncGeneration): String =
+        canonicalizeJsonElement(buildJsonObject {
+            put("generation_fingerprint", JsonPrimitive(generation.fingerprint))
+            put("generation_id", JsonPrimitive(generation.id))
+            put("rows", JsonArray(rows.map(::canonicalRequestRow)))
+            put("type", JsonPrimitive("oversync.generation-pinned-push-request.v1"))
+        })
 
     private fun parseWireKey(wireKeyJson: String): SyncKey {
         val parsed = json.parseToJsonElement(wireKeyJson) as? JsonObject
@@ -530,27 +816,42 @@ internal class OversqlitePushWorkflow(
         state: RuntimeState,
         snapshot: PushOutboundSnapshot,
         exception: PushConflictException,
+        reservationToken: String,
     ): Set<String> {
         val conflict = exception.conflict
-        val conflictingRow = snapshot.rows.firstOrNull {
-            it.schemaName == conflict.schema &&
-                it.tableName == conflict.table &&
-                it.wireKey == conflict.key
-        } ?: throw exception
+        val conflictingRow = requireMatchingConflictRow(snapshot, conflict)
 
         val localPayload = parseDirtyRowPayloadAsObject(conflictingRow)
+        validateAuthoritativeConflictRow(state, conflict)
         val context = ConflictContext(
             schema = conflict.schema,
             table = conflict.table,
             key = conflict.key,
             localOp = conflictingRow.op,
-            localPayload = localPayload,
+            localPayload = conflictingRow.takeIf { it.op != "DELETE" }?.localPayload?.let {
+                localStore.processPayloadForUpload(conflictingRow.tableName, it)
+            },
             baseRowVersion = conflict.baseRowVersion,
             serverRowVersion = conflict.serverRowVersion,
             serverRowDeleted = conflict.serverRowDeleted,
             serverRow = conflict.serverRow,
         )
+        val pending = db.transaction(TransactionMode.IMMEDIATE) {
+            val openingRecord = openingMutationAuthority()?.beforeMutation(
+                OversqliteOpeningMutationKind.RECORD_CONFLICT,
+            )
+            val stored = conflictStateStore.preserve(state, snapshot, conflict, context.localPayload)
+            outboxStateStore.retainRejected()
+            if (openingRecord != null) {
+                openingMutationAuthority()?.recordConflict(openingRecord, stored.pending)
+            }
+            stored
+        }
+        acknowledgePending(state)
         val resolution = resolver.resolve(context)
+        if (resolution == MergeResult.DeferConflict) {
+            throw ConflictNeedsResolutionException(pending.pending)
+        }
         val expectedColumns = if (resolution is MergeResult.KeepMerged) {
             tableInfoCache.get(db, context.table).columnNamesLower.toSet()
         } else {
@@ -564,43 +865,85 @@ internal class OversqlitePushWorkflow(
             expectedColumns = expectedColumns,
         )
         return when (decision) {
-            is ConflictPlanDecision.Apply -> applyExecutor.inApplyModeTransaction(state) { statementCache ->
-                conflictExecutor.applyConflictResolutionPlan(
-                    state = state,
-                    snapshot = snapshot,
-                    conflictingRow = conflictingRow,
-                    tableName = context.table,
-                    plan = decision.plan,
-                    statementCache = statementCache,
-                )
+            is ConflictPlanDecision.Apply -> {
+                // Capture before the driver: each slice reconstructs the same buffers.
+                val reservationBase = OversqliteWorkspace(db, config).reserved(reservationToken)
+                applyExecutor.inApplyModeTransaction(state) { statementCache ->
+                    val openingRecord = openingMutationAuthority()?.beforeMutation(
+                        OversqliteOpeningMutationKind.RESOLVE_CONFLICT,
+                    )
+                    conflictStateStore.requireCurrent(pending.pending)
+                    conflictExecutor.applyConflictResolutionPlan(
+                        state = state,
+                        snapshot = snapshot,
+                        conflictingRow = conflictingRow,
+                        tableName = context.table,
+                        plan = decision.plan,
+                        statementCache = statementCache,
+                        reservationToken = reservationToken,
+                        reservationBase = reservationBase,
+                    ).also {
+                        conflictStateStore.clear()
+                        if (openingRecord != null) {
+                            openingMutationAuthority()?.completeConflictDecision(openingRecord)
+                        }
+                    }
+                }
             }
 
             is ConflictPlanDecision.Invalid -> {
-                restoreOutboundSnapshotToDirtyRows(state, snapshot)
+                applyExecutor.inApplyModeTransaction(state) { statementCache ->
+                    val openingRecord = openingMutationAuthority()?.beforeMutation(
+                        OversqliteOpeningMutationKind.RESTORE_INVALID_RESOLUTION,
+                    )
+                    conflictStateStore.requireCurrent(pending.pending)
+                    conflictExecutor.restoreOutboundSnapshotToDirtyRows(snapshot, statementCache)
+                    conflictStateStore.clear()
+                    if (openingRecord != null) {
+                        openingMutationAuthority()?.completeConflictDecision(openingRecord)
+                    }
+                }
                 throw InvalidConflictResolutionException(conflict = context, result = resolution, message = decision.message)
             }
         }
     }
 
-    private suspend fun restoreOutboundSnapshotToDirtyRows(
-        state: RuntimeState,
+    private fun requireMatchingConflictRow(
         snapshot: PushOutboundSnapshot,
+        conflict: PushConflictDetails,
+    ): DirtyRowCapture = snapshot.rows.firstOrNull {
+        it.schemaName == conflict.schema && it.tableName == conflict.table &&
+            it.wireKey == conflict.key && it.op == conflict.op &&
+            it.baseRowVersion == conflict.baseRowVersion
+    } ?: throw RemoteResponseSemanticException("push conflict response")
+
+    private suspend fun validateAuthoritativeConflictRow(
+        state: RuntimeState,
+        conflict: PushConflictDetails,
     ) {
-        applyExecutor.inApplyModeTransaction(state) { statementCache ->
-            conflictExecutor.restoreOutboundSnapshotToDirtyRows(snapshot, statementCache)
+        val expectedSchema = state.validated.schemaForTable(conflict.table)
+        require(conflict.schema == expectedSchema) {
+            "push conflict schema ${conflict.schema} does not match client schema $expectedSchema"
         }
+        val serverRow = conflict.serverRow ?: return
+        val payload = serverRow as? JsonObject
+            ?: throw RemoteResponseSemanticException("push conflict response")
+        localStore.validateAndNormalizeSnapshotPayload(state, conflict.table, conflict.key, payload)
     }
 
     private fun parseDirtyRowPayloadAsObject(row: DirtyRowCapture): JsonObject? {
+        if (row.op == "DELETE") return null
         val payloadText = row.localPayload ?: return null
         return json.parseToJsonElement(payloadText) as? JsonObject
             ?: error("local ${row.op} conflict payload must be a JSON object")
     }
 
-    private fun pushChunkRows(): Int = config.uploadLimit.takeIf { it > 0 } ?: 1000
-
-    private fun committedBundleChunkRows(): Int = config.downloadLimit.takeIf { it > 0 } ?: 1000
 }
+
+private data class PushCommitResult(
+    val committed: CommittedPushBundle,
+    val rows: List<CommittedReplayRow>,
+)
 
 internal fun pushPendingStartDiagnostic(
     state: RuntimeState,
@@ -625,4 +968,5 @@ internal fun requireMatchingOutboxSourceId(
 internal data class PushWorkflowResult(
     val outcome: PushOutcome,
     val updatedTables: Set<String>,
+    val confirmedBundles: Set<Pair<String, Long>> = emptySet(),
 )

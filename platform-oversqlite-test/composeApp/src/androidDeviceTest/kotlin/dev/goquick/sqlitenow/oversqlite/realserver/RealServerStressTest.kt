@@ -1,7 +1,7 @@
 package dev.goquick.sqlitenow.oversqlite.realserver
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.runBlocking
+import dev.goquick.sqlitenow.oversqlite.realserver.runEnabledRealServerTest as runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,15 +31,15 @@ class RealServerStressTest {
                 db = dbA,
                 config = config,
                 http = httpA,
-                uploadLimit = 16,
-                downloadLimit = 2,
+                maxPushRows = 16,
+                maxPullBundles = 2,
             )
             val clientB = newRealServerClient(
                 db = dbB,
                 config = config,
                 http = httpB,
-                uploadLimit = 16,
-                downloadLimit = 2,
+                maxPushRows = 16,
+                maxPullBundles = 2,
             )
 
             clientA.openAndAttach(userId).getOrThrow()

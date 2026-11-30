@@ -1,0 +1,302 @@
+[
+  {
+    "path": "docs-engineering/oversqlite-cancellation-execution.md",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Names one governing paired contract for cancellation; the SQLiteNow authority is tracked and its Go companion is bound by the qualification profile."
+  },
+  {
+    "path": "docs-engineering/oversqlite-cancellation-execution.md",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Names one governing paired contract for cancellation; the SQLiteNow authority is tracked and its Go companion is bound by the qualification profile."
+  },
+  {
+    "path": "docs-engineering/oversqlite-dependency-planning.md",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Names the paired Go validation authority whose bounded schedule is bound by the local qualification profile."
+  },
+  {
+    "path": "docs-engineering/oversqlite-validation.md",
+    "token": "specs/OpenAPI/corpus",
+    "count": 1,
+    "reason": "This slash-delimited phrase enumerates the three governing artifacts in an existing runbook pinned by the shared recovery corpus."
+  },
+  {
+    "path": "docs-engineering/oversqlite-validation.md",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Names the paired Go authority or the three wire-contract artifacts governed by this pinned runbook."
+  },
+  {
+    "path": "library-oversqlite/build.gradle.kts",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact tracked SQLiteNow authority used by the clean-checkout recovery conformance task."
+  },
+  {
+    "path": "library-oversqlite/build.gradle.kts",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact tracked SQLiteNow authority used by the clean-checkout recovery conformance task."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/r0001-oversqlite-durable-recovery-checklist.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedContractFixtureSupport.kt",
+    "token": "specs/r0001-oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the versioned recovery fixture pin inventory."
+  },
+  {
+    "path": "library-oversqlite/src/jvmTest/kotlin/dev/goquick/sqlitenow/oversqlite/SharedFinalStateUniqueFixtureTest.kt",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact tracked SQLiteNow authority bound by the shared final-state fixture."
+  },
+  {
+    "path": "oversqlite-contracts/local-planning/README.md",
+    "token": "SE03",
+    "count": 1,
+    "reason": "Historical ownership decision referenced in an existing manifest-bound fixture document."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/r0001-oversqlite-durable-recovery-checklist.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "oversqlite-contracts/recovery/authority-pins.json",
+    "token": "specs/r0001-oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key in the shared recovery corpus consumed by Go v0.5.0 and SQLiteNow."
+  },
+  {
+    "path": "specs/oversqlite-durable-recovery.md",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Tracked recovery contract read at this exact SQLiteNow path by Go v0.5.0 and the paired JVM conformance task."
+  },
+  {
+    "path": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Tracked final-state contract read at this exact SQLiteNow path by Go v0.5.0 and the paired JVM conformance task."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/r0001-oversqlite-durable-recovery-checklist.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/oversqlite_smoke.py",
+    "token": "specs/r0001-oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority key verified by the fail-closed recovery qualification input check."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/2026-10-25-oversqlite-qualification-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/r0001-oversqlite-durable-recovery-checklist.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/planner.py",
+    "token": "specs/r0001-oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority checked during reviewed full-profile admission."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "se03",
+    "count": 2,
+    "reason": "Existing Go v0.5.0 package name in the reviewed root vet command; the sibling package is pinned at its published path."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/2026-10-25-oversqlite-qualification-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/p0000-oversqlite-protocol-simplification-and-efficiency.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/p0001-oversqlite-fk-safe-sync-and-automatic-resolution.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/r0001-oversqlite-durable-recovery-checklist.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/r0001-oversqlite-durable-recovery-validation.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/profiles/oversqlite-full.json",
+    "token": "specs/r0001-oversqlite-durable-recovery.md",
+    "count": 1,
+    "reason": "Exact paired authority in the reviewed full-profile seal or pinned Go v0.5.0 package in its vet command."
+  },
+  {
+    "path": "tools/qualification/tests/test_planner.py",
+    "token": "specs/local-authority.md",
+    "count": 1,
+    "reason": "Controlled fixture proving that an unselected disposable specification cannot affect default planning."
+  }
+]

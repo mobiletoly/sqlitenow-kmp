@@ -4,7 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.goquick.sqlitenow.oversqlite.OversqliteConfig
 import dev.goquick.sqlitenow.oversqlite.SyncTable
 import dev.goquick.sqlitenow.oversqlite.platform.generated.RealServerGeneratedDatabase
-import kotlinx.coroutines.runBlocking
+import dev.goquick.sqlitenow.oversqlite.realserver.runEnabledRealServerTest as runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,7 +35,7 @@ class RealServerGeneratedConfigTest {
                 db = dbA,
                 http = httpA,
                 oversqliteConfig = OversqliteConfig(
-                    schema = config.schema,
+                    generationId = 1L, databaseId = "platform-sync", serviceId = "nethttp-server-example",
                     syncTables = RealServerGeneratedDatabase.syncTables,
                 ),
             )
@@ -43,7 +43,7 @@ class RealServerGeneratedConfigTest {
                 db = dbB,
                 http = httpB,
                 oversqliteConfig = OversqliteConfig(
-                    schema = config.schema,
+                    generationId = 1L, databaseId = "platform-sync", serviceId = "nethttp-server-example",
                     syncTables = RealServerGeneratedDatabase.syncTables,
                 ),
             )
@@ -100,7 +100,19 @@ class RealServerGeneratedConfigTest {
                 client.openAndAttach(randomUserId()).getOrThrow()
             }.exceptionOrNull()
             assertTrue(error?.message?.contains("TEXT PRIMARY KEY or BLOB PRIMARY KEY") == true)
-            assertEquals(0L, scalarLong(db, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '_sync_%'"))
+            val inspection = db.reopenForInspection()
+            try {
+                assertEquals(
+                    0L,
+                    scalarLong(
+                        inspection,
+                        "SELECT COUNT(*) FROM sqlite_master " +
+                            "WHERE name LIKE '_sync_%' AND lower(name) != '_sync_opening_state'",
+                    ),
+                )
+            } finally {
+                inspection.close()
+            }
         } finally {
             http.close()
             db.close()

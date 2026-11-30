@@ -45,3 +45,9 @@ AGENTS.md
 
 /plans
 /specs/
+
+# Python local caches and bytecode
+__pycache__/
+*.py[cod]
+
+/.artifacts

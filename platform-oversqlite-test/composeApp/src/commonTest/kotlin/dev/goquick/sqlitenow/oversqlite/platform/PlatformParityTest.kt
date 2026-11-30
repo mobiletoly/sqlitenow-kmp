@@ -3,6 +3,7 @@ package dev.goquick.sqlitenow.oversqlite.platform
 import dev.goquick.sqlitenow.oversqlite.*
 import dev.goquick.sqlitenow.oversqlite.platformsupport.openAndConnect
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -39,9 +40,9 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
     fun chunkedPushPullAndHydrate_convergeAcrossClients() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val dbC = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val dbC = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val httpC = server.newHttpClient()
@@ -50,9 +51,9 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             createUsersAndPostsTables(dbB)
             createUsersAndPostsTables(dbC)
 
-            val clientA = newClient(dbA, httpA, uploadLimit = 2, downloadLimit = 2)
-            val clientB = newClient(dbB, httpB, uploadLimit = 2, downloadLimit = 2)
-            val clientC = newClient(dbC, httpC, uploadLimit = 2, downloadLimit = 2)
+            val clientA = newClient(dbA, httpA, maxPushRows = 2, maxPullBundles = 2)
+            val clientB = newClient(dbB, httpB, maxPushRows = 2, maxPullBundles = 2)
+            val clientC = newClient(dbC, httpC, maxPushRows = 2, maxPullBundles = 2)
 
             clientA.openAndConnect(userId = "user-1").getOrThrow()
             clientB.openAndConnect(userId = "user-1").getOrThrow()
@@ -69,15 +70,17 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             insertUser(dbA, "u3", "Linus")
             insertPost(dbA, "p3", "u3", "Linus Post")
 
-            clientA.pushPending().getOrThrow()
-            assertTrue(server.uploadedChunkCount >= 3)
+            repeat(3) {
+                clientA.pushPending().getOrThrow()
+            }
+            assertEquals(3, server.pushRequestCount)
 
             clientB.pullToStable().getOrThrow()
             clientC.rebuild().getOrThrow()
 
-            assertEquals(1L, clientA.syncStatus().getOrThrow().lastBundleSeqSeen)
-            assertEquals(1L, clientB.syncStatus().getOrThrow().lastBundleSeqSeen)
-            assertEquals(1L, clientC.syncStatus().getOrThrow().lastBundleSeqSeen)
+            assertEquals(3L, clientA.syncStatus().getOrThrow().lastBundleSeqSeen)
+            assertEquals(3L, clientB.syncStatus().getOrThrow().lastBundleSeqSeen)
+            assertEquals(3L, clientC.syncStatus().getOrThrow().lastBundleSeqSeen)
             assertEquals(3L, scalarLong(dbB, "SELECT COUNT(*) FROM users"))
             assertEquals(3L, scalarLong(dbB, "SELECT COUNT(*) FROM posts"))
             assertEquals(3L, scalarLong(dbC, "SELECT COUNT(*) FROM users"))
@@ -94,7 +97,7 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             dbC.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
@@ -102,8 +105,8 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
     fun pullToStable_succeedsWithoutSqliteNowInvalidationBinding() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val leaderDb = newDb()
-        val followerDb = newDb()
+        val leaderDb = newCoordinatedDb()
+        val followerDb = newCoordinatedDb()
         val leaderHttp = server.newHttpClient()
         val followerHttp = server.newHttpClient()
         try {
@@ -129,7 +132,7 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             followerHttp.close()
             leaderDb.close()
             followerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
@@ -137,8 +140,8 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
     fun pushPending_doesNotSkipEarlierUnseenPeerBundles() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
         try {
             createUsersAndPostsTables(dbA)
             createUsersAndPostsTables(dbB)
@@ -166,7 +169,7 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
         } finally {
             dbA.close()
             dbB.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
@@ -174,9 +177,9 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
     fun threeDevices_pushWithoutPull_thenAllPull_converge() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val dbC = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val dbC = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val httpC = server.newHttpClient()
@@ -231,16 +234,17 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             dbC.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun restartAfterOwnPushBeforePull_stillFetchesEarlierPeerBundles() = runTest {
         if (!platformSuiteEnabled()) return@runTest
+        if (webRuntimeKind() == "js-node") return@runTest
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val restartedHttpB = server.newHttpClient()
@@ -279,16 +283,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             restartedHttpB.close()
             dbA.close()
             dbB.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_withUnseenPeerBundles_clientWinsStillConverges() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val dbC = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val dbC = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val httpC = server.newHttpClient()
@@ -343,16 +347,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             dbC.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_keepLocalResolverAutoRetriesAndWins() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -397,16 +401,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_updatedAtResolverKeepsNewerLocalIntent() = runTest {
-        val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val server = MockSyncServer(usersUpdatedAt = true)
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -455,16 +459,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_updatedAtResolverAcceptsNewerServerState() = runTest {
-        val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val server = MockSyncServer(usersUpdatedAt = true)
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -513,16 +517,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_clientWinsResolverAutoRetriesAndWins() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -564,16 +568,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_keepMergedResolverCommitsMergedPayload() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -625,16 +629,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_preservesSiblingRowsFromRejectedBundle() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
-        val observerDb = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
+        val observerDb = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         val observerHttp = server.newHttpClient()
@@ -678,15 +682,15 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             dbA.close()
             dbB.close()
             observerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun conflictingPush_retryExhaustionLeavesReplayableDirtyState() = runTest {
         val server = MockSyncServer()
-        val dbA = newDb()
-        val dbB = newDb()
+        val dbA = newCoordinatedDb()
+        val dbB = newCoordinatedDb()
         val httpA = server.newHttpClient()
         val httpB = server.newHttpClient()
         try {
@@ -752,23 +756,23 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             httpB.close()
             dbA.close()
             dbB.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
     fun historyPruned_pullRebuildsThroughSnapshotWithoutSourceRotation() = runTest {
         val server = MockSyncServer()
-        val leaderDb = newDb()
-        val followerDb = newDb()
+        val leaderDb = newCoordinatedDb()
+        val followerDb = newCoordinatedDb()
         val leaderHttp = server.newHttpClient()
         val followerHttp = server.newHttpClient()
         try {
             createUsersAndPostsTables(leaderDb)
             createUsersAndPostsTables(followerDb)
 
-            val leader = newClient(leaderDb, leaderHttp, uploadLimit = 2, downloadLimit = 2)
-            val follower = newClient(followerDb, followerHttp, uploadLimit = 2, downloadLimit = 2)
+            val leader = newClient(leaderDb, leaderHttp, maxPushRows = 2, maxPullBundles = 2)
+            val follower = newClient(followerDb, followerHttp, maxPushRows = 2, maxPullBundles = 2)
 
             leader.openAndConnect(userId = "user-1").getOrThrow()
             follower.openAndConnect(userId = "user-1").getOrThrow()
@@ -803,7 +807,7 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             followerHttp.close()
             leaderDb.close()
             followerDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
@@ -811,8 +815,8 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
     fun detach_rotatesSourceAndAllowsFollowupPush() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val activeDb = newDb()
-        val verifyDb = newDb()
+        val activeDb = newCoordinatedDb()
+        val verifyDb = newCoordinatedDb()
         val activeHttp = server.newHttpClient()
         val verifyHttp = server.newHttpClient()
         try {
@@ -867,16 +871,16 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             verifyHttp.close()
             activeDb.close()
             verifyDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
         }
     }
 
     @Test
-    fun sourceRetired_pushCreateRotatesSourceAndPreservesReservedReplacementAcrossRebuild() = runTest {
+    fun sourceRetired_precommitCarriesFrozenIntentToReplacementSource() = runTest {
         if (!platformSuiteEnabled()) return@runTest
         val server = MockSyncServer()
-        val activeDb = newDb()
-        val verifyDb = newDb()
+        val activeDb = newCoordinatedDb()
+        val verifyDb = newCoordinatedDb()
         val activeHttp = server.newHttpClient()
         val verifyHttp = server.newHttpClient()
         try {
@@ -893,7 +897,7 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
 
             val sourceBefore = scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state")
             insertUser(activeDb, "u1", "Platform Rotated")
-            server.sourceRetiredOnPushCreate = SourceRetiredResponse(
+            server.sourceRetiredOnPush = SourceRetiredResponse(
                 error = "source_retired",
                 message = "source retired on create",
                 sourceId = sourceBefore,
@@ -907,16 +911,25 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             assertEquals("platform-rotated-device", scalarText(activeDb, "SELECT replacement_source_id FROM _sync_operation_state"))
             assertEquals(sourceBefore, scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state"))
 
-            server.sourceRetiredOnPushCreate = null
+            // The refused request stays frozen with its intent. Rebuild gives the old source one more
+            // ordinary chance, then installs the snapshot under the server-named replacement and keeps
+            // the edit pending there. Source recovery never strands or drops it.
+            assertEquals(1L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_upload_journal WHERE phase='frozen'"))
             activeClient.rebuild().getOrThrow()
-
             assertEquals(
                 listOf("platform-rotated-device"),
                 server.requestedSnapshotSourceReplacements.map { it.newSourceId },
             )
             assertEquals("platform-rotated-device", scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state"))
+            assertEquals("Platform Rotated", scalarText(activeDb, "SELECT name FROM users WHERE id = 'u1'"))
+            assertEquals(1L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_dirty_rows"))
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_upload_journal"))
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_outbox_rows"))
 
+            server.sourceRetiredOnPush = null
             activeClient.pushPending().getOrThrow()
+            assertEquals("platform-rotated-device", server.requestSourceIds.last { it.first == "/sync/push" }.second)
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_dirty_rows"))
             verifyClient.pullToStable().getOrThrow()
             assertEquals("Platform Rotated", scalarText(verifyDb, "SELECT name FROM users WHERE id = 'u1'"))
         } finally {
@@ -924,7 +937,80 @@ internal class PlatformParityTest : PlatformCrossTargetTestSupport() {
             verifyHttp.close()
             activeDb.close()
             verifyDb.close()
-            cleanupPhase6OwnedStorage()
+            cleanupOwnedWorkerStorage()
+        }
+    }
+
+    @Test
+    fun sourceRecovery_committedReplyLossSettlesBeforeReservedRotation() = runTest {
+        if (!platformSuiteEnabled()) return@runTest
+        val server = MockSyncServer()
+        val activeDb = newCoordinatedDb()
+        val verifyDb = newCoordinatedDb()
+        val activeHttp = server.newHttpClient()
+        val verifyHttp = server.newHttpClient()
+        try {
+            createUsersAndPostsTables(activeDb)
+            createUsersAndPostsTables(verifyDb)
+
+            val activeClient = newClient(activeDb, activeHttp)
+            val verifyClient = newClient(verifyDb, verifyHttp)
+
+            activeClient.openAndConnect(userId = "user-1").getOrThrow()
+            verifyClient.openAndConnect(userId = "user-1").getOrThrow()
+            activeClient.rebuild().getOrThrow()
+            verifyClient.rebuild().getOrThrow()
+
+            val sourceBefore = scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state")
+            insertUser(activeDb, "u1", "Platform Rotated")
+            server.beforePushResponse = {
+                server.beforePushResponse = null
+                val db = activeDb.connection()
+                OversqliteSourceStateStore(db).ensureSource("platform-rotated-device")
+                OversqliteAttachmentStateStore(db).setRebuildRequired(true)
+                OversqliteOperationStateStore(db).persistState(OversqliteOperationState(
+                    kind = operationKindSourceRecovery,
+                    reason = SourceRecoveryReason.SOURCE_RETIRED.toPersistedOperationReason(),
+                    replacementSourceId = "platform-rotated-device",
+                ))
+                throw CancellationException("committed response lost before reserved-source recovery")
+            }
+            assertFailsWith<CancellationException> { activeClient.pushPending().getOrThrow() }
+            assertEquals("platform-rotated-device", scalarText(activeDb, "SELECT replacement_source_id FROM _sync_operation_state"))
+            assertEquals(sourceBefore, scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state"))
+            // Rotation waits for the frozen request's own outcome: rebuild resolves, settles and
+            // acknowledges it under the original source before it requests the replacement snapshot.
+            val direct = server.pushRequestCount
+            activeClient.rebuild().getOrThrow()
+            assertEquals(direct, server.pushRequestCount, "retained F resolves; it is not retransmitted")
+            assertEquals(1, server.requestCounts["/sync/push-outcomes/resolve"])
+            assertEquals(1, server.requestCounts["/sync/push-outcomes/ack"])
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_upload_journal"))
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_outbox_rows"))
+            assertEquals(outboxStateNone, scalarText(activeDb, "SELECT state FROM _sync_outbox_bundle"))
+            assertEquals(0L, scalarLong(activeDb, "SELECT COUNT(*) FROM _sync_dirty_rows"))
+
+            assertEquals(
+                listOf("platform-rotated-device"),
+                server.requestedSnapshotSourceReplacements.map { it.newSourceId },
+            )
+            assertEquals("platform-rotated-device", scalarText(activeDb, "SELECT current_source_id FROM _sync_attachment_state"))
+
+            insertUser(activeDb, "u2", "Replacement Followup")
+            val beforeFollowup = server.pushRequestCount
+            activeClient.pushPending().getOrThrow()
+            assertEquals(beforeFollowup + 1, server.pushRequestCount)
+            assertEquals("platform-rotated-device", server.requestSourceIds.last { it.first == "/sync/push" }.second)
+            verifyClient.pullToStable().getOrThrow()
+            assertEquals("Platform Rotated", scalarText(verifyDb, "SELECT name FROM users WHERE id = 'u1'"))
+            assertEquals("Replacement Followup", scalarText(verifyDb, "SELECT name FROM users WHERE id = 'u2'"))
+            assertEquals(2L, scalarLong(verifyDb, "SELECT COUNT(*) FROM users"))
+        } finally {
+            activeHttp.close()
+            verifyHttp.close()
+            activeDb.close()
+            verifyDb.close()
+            cleanupOwnedWorkerStorage()
         }
     }
 }

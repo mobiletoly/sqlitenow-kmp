@@ -122,7 +122,7 @@ internal class SnapshotSourceRecoveryRequiredException(
     override val category: OversqliteErrorCategory = OversqliteErrorCategory.STATE
 }
 
-class CommittedReplayPrunedException(
+class PushReplayHistoryPrunedException(
     rawBody: String,
 ) : DownloadHttpException(HttpStatusCode.Conflict, rawBody)
 
@@ -146,18 +146,67 @@ class SourceReplacementInvalidHttpException(
         }
 }
 
-class CommittedBundleNotFoundException(
-    rawBody: String,
-) : DownloadHttpException(HttpStatusCode.NotFound, rawBody)
-
 class PushConflictException(
     rawBody: String,
     val response: PushConflictResponse,
-) : UploadHttpException(HttpStatusCode.Conflict, rawBody) {
+    statusCode: HttpStatusCode = HttpStatusCode.Conflict,
+) : UploadHttpException(statusCode, rawBody) {
     override val category: OversqliteErrorCategory = OversqliteErrorCategory.CONFLICT
 
     val conflict: PushConflictDetails
         get() = response.conflict ?: error("push conflict response is missing conflict details")
+}
+
+/**
+ * The server already retains a terminal outcome at the frozen source sequence for a different
+ * request: an earlier freeze reached the server but its local commit was lost. The frozen request
+ * was never admitted, so recovery reads the retained outcome by sequence instead of failing.
+ */
+internal class PushOutcomeMismatchException(
+    val binding: PushOperationBinding,
+) : RuntimeException("server retains a different terminal outcome for the frozen source sequence"),
+    OversqliteCategorizedException {
+    override val category: OversqliteErrorCategory = OversqliteErrorCategory.STATE
+}
+
+internal fun decodePushOutcomeMismatchExceptionOrNull(
+    status: HttpStatusCode,
+    rawBody: String,
+    binding: PushOperationBinding,
+): PushOutcomeMismatchException? {
+    decodeErrorResponseOrNull(
+        status = status,
+        rawBody = rawBody,
+        expectedStatus = HttpStatusCode.Conflict,
+        expectedError = "push_outcome_mismatch",
+    ) ?: return null
+    return PushOutcomeMismatchException(binding)
+}
+
+private val retainedOutcomeLookupErrorStatuses = mapOf(
+    "push_outcome_absent" to 409,
+    "push_outcome_pending" to 409,
+    "push_outcome_mismatch" to 409,
+    "push_outcome_acknowledged" to 410,
+    "source_sequence_out_of_order" to 409,
+)
+
+/** No lookup error proves noncommit; each keeps the frozen request intact as a typed blocker. */
+internal fun decodeRetainedOutcomeLookupErrorOrNull(
+    status: HttpStatusCode,
+    rawBody: String,
+): OversqliteRemoteContractException? {
+    val error = runCatching { httpErrorJson.decodeFromString<ErrorResponse>(rawBody) }.getOrNull() ?: return null
+    if (retainedOutcomeLookupErrorStatuses[error.error] != status.value) return null
+    return OversqliteRemoteContractException(
+        code = error.error,
+        httpStatus = status.value,
+        operation = "push retained outcome",
+        remediation = "preserve_frozen_upload",
+        retryable = false,
+        generationId = null,
+        message = "retained outcome lookup failed: ${error.error}",
+    )
 }
 
 private val AUTH_HTTP_STATUSES = setOf(401, 403)
@@ -172,43 +221,17 @@ internal fun DownloadHttpException.toHistoryPrunedOrNull(): HistoryPrunedExcepti
     return HistoryPrunedException("server history required for incremental sync has been pruned")
 }
 
-internal fun decodePushConflictExceptionOrNull(
+internal fun decodePushReplayHistoryPrunedExceptionOrNull(
     status: HttpStatusCode,
     rawBody: String,
-): PushConflictException? {
-    if (status != HttpStatusCode.Conflict) return null
-    val response = runCatching {
-        httpErrorJson.decodeFromString<PushConflictResponse>(rawBody)
-    }.getOrNull() ?: return null
-    if (response.error != "push_conflict" || response.conflict == null) return null
-    validatePushConflictDetails(response.conflict)
-    return PushConflictException(rawBody = "", response = response.copy(message = ""))
-}
-
-internal fun decodeCommittedBundleNotFoundExceptionOrNull(
-    status: HttpStatusCode,
-    rawBody: String,
-): CommittedBundleNotFoundException? {
-    decodeErrorResponseOrNull(
-        status = status,
-        rawBody = rawBody,
-        expectedStatus = HttpStatusCode.NotFound,
-        expectedError = "committed_bundle_not_found",
-    ) ?: return null
-    return CommittedBundleNotFoundException(rawBody = "")
-}
-
-internal fun decodeCommittedReplayPrunedExceptionOrNull(
-    status: HttpStatusCode,
-    rawBody: String,
-): CommittedReplayPrunedException? {
+): PushReplayHistoryPrunedException? {
     decodeErrorResponseOrNull(
         status = status,
         rawBody = rawBody,
         expectedStatus = HttpStatusCode.Conflict,
         expectedError = "history_pruned",
     ) ?: return null
-    return CommittedReplayPrunedException(rawBody = "")
+    return PushReplayHistoryPrunedException(rawBody = "")
 }
 
 internal data class ValidatedSourceRetiredWire(

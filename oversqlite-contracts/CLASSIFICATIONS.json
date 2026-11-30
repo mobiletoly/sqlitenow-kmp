@@ -1,0 +1,222 @@
+{
+  "formatVersion": 1,
+  "currentProtocolFixtures": [
+    "local-apply/a1.json",
+    "local-apply/unique-final-state.json",
+    "protocol-handshake/connect.json",
+    "protocol-http/requests.json",
+    "watch/basic.json",
+    "wire/compact-rows.json",
+    "wire/compression.json",
+    "wire/limits.json",
+    "recovery/protocol.json"
+  ],
+  "contractConsumerCoverage": {
+    "go": "Every current family executes in V01 against codecs, hashes, boundary validators or explicit pure-contract reducers; historical lifecycle traces are separately classified.",
+    "jvm": "Every current family executes in the selected SharedRecoveryProtocolFixtureTest including existing contract executors; pure contract proof is separate from platform/live runtime qualification.",
+    "localExecutionContract": {
+      "scope": "internal-work-slice",
+      "publicSchedulingYield": false,
+      "fixtures": [
+        "local-apply/a1.json",
+        "local-apply/a3-workspace.json"
+      ],
+      "runtimeQualification": "paired work-slice completion profile; independent pure-contract checks are not runtime evidence",
+      "deviceLoadQualification": {
+        "userIsolation": "process",
+        "defaultSimulatorMode": "process",
+        "retainedSdkStressMode": "goroutine",
+        "activeUsersBound": "concurrency",
+        "childVerifierConnections": 1,
+        "childCompleteScenario": true,
+        "parentFinalVerification": true,
+        "deadlinesSeconds": {
+          "rehearsal": 600,
+          "acceptance": 1200
+        },
+        "sdkDefaultsUnchanged": true
+      },
+      "historyProjectionRetryTiming": {
+        "response": {
+          "httpStatus": 503,
+          "error": "history_projection_capacity_exceeded",
+          "retryAfterDeltaSeconds": 1
+        },
+        "minimumDelayMillis": 1000,
+        "transportAttemptsUnchanged": true,
+        "defaultsUnchanged": true,
+        "cancellationInterruptsWait": true,
+        "noLocalSliceTransportBackoff": true
+      },
+      "writerReservationBinding": {
+        "scope": "one-read-only-decision-building-phase-in-one-writer",
+        "entries": 8,
+        "bytes": 1024,
+        "freshBindingEveryWriter": true,
+        "keepLedgerValidationAndRowWork": true,
+        "capacityFallback": "uncached",
+        "noWorkWeightOrSliceQuantumChange": true,
+        "sharedWith": "guardedReplayDecisionContinuation"
+      },
+      "guardedReplayDecisionContinuation": {
+        "entries": 8,
+        "bytes": 1024,
+        "freshFullGuardEachWriter": true,
+        "invalidateBeforeBusinessMutation": true,
+        "retainedDecisionCopiesCharged": true,
+        "recordWeightsUnchanged": true,
+        "noQuantumOrDefaultChange": true,
+        "includesWriterBindingCharge": true
+      },
+      "emptyDependencyTraversal": {
+        "completedIndexRequired": true,
+        "physicalAbsenceRequired": true,
+        "onePendingRootPerBoundedStep": true,
+        "nonemptyPathUnchanged": true,
+        "workWeightsAndQuantaUnchanged": true,
+        "noWireChange": true,
+        "pendingRootExistenceRequired": true
+      },
+      "independentPushPlanning": {
+        "completedZeroEdges": true,
+        "physicalAbsenceRequired": true,
+        "onePristineNodePerStep": true,
+        "sameReadyOrderingAndCharge": true,
+        "partialAndNonemptyDfsUnchanged": true,
+        "rawKernelsUnchanged": true,
+        "workWeightsAndQuantumUnchanged": true
+      }
+    },
+    "finalStateUniqueRuntime": {
+      "fixtures": [
+        "local-apply/unique-final-state.json"
+      ],
+      "go": "oversqlite.TestSharedFinalStateUniqueFixtures executes every case against SQLite",
+      "jvm": "SharedFinalStateUniqueFixtureTest executes every case against SQLite; common/platform tests supplement it",
+      "wireChanges": false
+    },
+    "durableRecovery": {
+      "fixture": "recovery/protocol.json",
+      "goConsumer": "TestSharedRecoveryProtocolFixtures",
+      "jvmConsumer": "SharedRecoveryProtocolFixtureTest",
+      "runtimeQualification": "pending C02-C07; workflow reducers are contract proof only. The retainedRequests family, the lost-freeze workflow/request-count traces and push_outcome_absent bind the sequence-only retained lookup (r0001 sections 3.2.1 and 6.1); actual lost-freeze convergence is Kotlin/Go runtime evidence.",
+      "wireMarker": "v1",
+      "legacySupport": false,
+      "sourceOwnership": "Client upload and trusted writer source IDs are disjoint per scope; existing source_generation_conflict409 is contract-covered. Actual ownership, zero callback/receipt/effect mutation and cleanup/restart fences are V02server runtime obligations."
+    }
+  },
+  "historicalFixtureInputs": [
+    {
+      "path": "canonical-json/jcs-uniform-numeric-strings.json",
+      "reason": "Historical pre-simplification verbose-wire canonical examples retained only as codec migration input; they are not current HTTP payloads."
+    },
+    {
+      "path": "lifecycle/behavior/",
+      "reason": "Historical pre-simplification SQLite runtime-state fixtures retained only to prove that the replaced local layout is not accepted."
+    },
+    {
+      "path": "local-schema/",
+      "reason": "Historical pre-simplification generated local-schema expectations retained only as old-layout input."
+    },
+    {
+      "path": "pull-snapshot/behavior/",
+      "reason": "Historical pre-simplification verbose pull and snapshot behavior retained only as input; it is not accepted by the active compact decoder."
+    },
+    {
+      "path": "push/behavior/",
+      "reason": "Historical pre-simplification push-session and committed-row behavior retained only as input; it is not an active client path."
+    },
+    {
+      "path": "runtime-state/",
+      "reason": "Historical pre-simplification SQLite runtime schema and transition inputs retained only as fail-closed old-layout evidence."
+    },
+    {
+      "path": "watch/behavior/",
+      "reason": "Historical pre-simplification watch behavior retaining source-bearing events only as input; current watch events contain exactly bundle_seq."
+    },
+    {
+      "path": "schema-evolution/client-upgrade/v1/",
+      "reason": "Accepted historical client-upgrade corpus whose recorded wire exchanges predate protocol simplification."
+    },
+    {
+      "path": "schema-evolution/sqlitenow-adapter/v1.json",
+      "reason": "Historical dispatch index for the accepted client-upgrade corpus; not current wire authority."
+    },
+    {
+      "path": "pull-snapshot/basic.json",
+      "reason": "Historical pre-durable-recovery envelope input; retained unchanged only for original codec/hash regression, never accepted as current terminal/snapshot envelope."
+    },
+    {
+      "path": "push/basic-insert.json",
+      "reason": "Historical pre-durable-recovery envelope input; retained unchanged only for original codec/hash regression, never accepted as current terminal/snapshot envelope."
+    },
+    {
+      "path": "wire/faults.json",
+      "reason": "Historical pre-durable-recovery lifecycle/ordering trace; new outcome/ack/sequence semantics execute in recovery/protocol.json. Existing transport/codec arithmetic remains regression input."
+    },
+    {
+      "path": "wire/request-counts.json",
+      "reason": "Historical pre-durable-recovery lifecycle/ordering trace; new outcome/ack/sequence semantics execute in recovery/protocol.json. Existing transport/codec arithmetic remains regression input."
+    },
+    {
+      "path": "wire/errors.json",
+      "reason": "Historical pre-durable-recovery lifecycle/ordering trace; new outcome/ack/sequence semantics execute in recovery/protocol.json. Existing transport/codec arithmetic remains regression input."
+    }
+  ],
+  "localContractCandidates": [
+    {
+      "path": "local-planning/dependency-planning.json",
+      "coverage": "Paired pure-contract checks of state discriminators, full-base copy witnesses, hard-boundary arithmetic, guard equality, six bounded acyclic rekey relationship/order witnesses with live server-parent owner/target validation and explicit future ownership. No baseline, capture/coalescing, SQLite persistence/restart, SCC planner or lifecycle runtime execution.",
+      "goConsumer": "oversync/dependency_planning_contract_test.go:TestContractCorpus_DependencyPlanning",
+      "jvmConsumer": "SharedDependencyPlanningContractTest.dependencyPlanningContract",
+      "runtimeOwners": [
+        "baseline-lifecycle",
+        "dependency-planning",
+        "public-sync-live"
+      ],
+      "contract": "dependency-planning"
+    },
+    {
+      "path": "local-apply/a3-workspace.json",
+      "contract": "a3-workspace",
+      "coverage": "Independent pure local decision/arithmetic, soft bounded-step overshoot and first-ready work outcomes, and classified physical-inventory checks. Snapshot payload reuse is Kotlin-specific; no identical Go/Kotlin retained representation is asserted. No SQLite execution or runtime qualification. Work-limit cases execute internal-slice decisions; ordinary public operations complete without scheduling-yield failures. Paired consumers also assert the charged 2-entry/256-byte writer-scoped scalar snapshot and release-before-continuation contract. The optional guard snapshot declares4entries/8192bytes,1024-byte initialization ceiling, writer-only reuse and SDK-delete invalidation. Decision-copy allowance uses one captured outer base and a conservative maximum across slices, with once-only outer release. Fresh-database completion excludes older-format upgrade compatibility while requiring current-format reopen and restart/replay. Writer-owned descriptor reuse retains the same admitted current state, validates NONE once, invalidates deletion and never crosses writers; per-step current workspace remains charged. Go ready atomic statements use the same admitted pool and prepaid credits with16-argument/64KiB bounds and original one-shot fallback; no Go/Kotlin representation identity is asserted.",
+      "goConsumer": "oversync/contract_a3_test.go:TestContractCorpus_A3Workspace",
+      "jvmConsumer": "SharedWorkspaceContractTest.contract",
+      "runtimeOwners": [
+        "a3-settlement",
+        "a3-workspace",
+        "a3-replay",
+        "a3-format"
+      ]
+    },
+    {
+      "path": "local-apply/a3-pending.json",
+      "contract": "a3-pending",
+      "coverage": "Independent pure local decision/arithmetic and exact physical-inventory checks. No SQLite execution or runtime qualification.",
+      "goConsumer": "oversync/contract_a3_test.go:TestContractCorpus_A3Pending",
+      "jvmConsumer": "SharedPendingContractTest.contract",
+      "runtimeOwners": [
+        "a3-settlement",
+        "a3-workspace",
+        "a3-replay",
+        "a3-format"
+      ]
+    }
+  ],
+  "localPersistenceFormats": [
+    {
+      "path": "local-planning/provenance-storage.json",
+      "contract": "sqlite-now-complete-context",
+      "formatIdentity": "complete-context-v1",
+      "jvmConsumer": "SharedProvenanceStorageContractTest",
+      "goConsumer": null,
+      "scope": "Kotlin SDK retained layout only; existing paired logical planning and HTTP fixtures unchanged",
+      "families": [
+        "complete-context-equality",
+        "reference-integrity",
+        "bounded-cleanup",
+        "logical-storage"
+      ]
+    }
+  ]
+}

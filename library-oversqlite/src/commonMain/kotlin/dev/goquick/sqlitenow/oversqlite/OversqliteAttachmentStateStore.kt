@@ -23,12 +23,14 @@ internal const val attachmentBindingAttached = "attached"
 
 internal data class OversqliteAttachmentState(
     val currentSourceId: String = "",
+    val attachmentEpoch: Long = 1,
     val bindingState: String = attachmentBindingAnonymous,
     val attachedUserId: String = "",
     val schemaName: String = "",
     val lastBundleSeqSeen: Long = 0,
     val rebuildRequired: Boolean = false,
     val pendingInitializationId: String = "",
+    val initializationReconnectRequired: Boolean = false,
 )
 
 internal class OversqliteAttachmentStateStore(
@@ -38,7 +40,7 @@ internal class OversqliteAttachmentStateStore(
         return db.queryRequiredSingle(
             sql = """
                 SELECT current_source_id, binding_state, attached_user_id, schema_name,
-                       last_bundle_seq_seen, rebuild_required, pending_initialization_id
+                       last_bundle_seq_seen, rebuild_required, pending_initialization_id, attachment_epoch, initialization_reconnect_required
                 FROM _sync_attachment_state
                 WHERE singleton_key = 1
             """.trimIndent(),
@@ -46,6 +48,8 @@ internal class OversqliteAttachmentStateStore(
         ) { st ->
             OversqliteAttachmentState(
                 currentSourceId = requireValidOptionalOversqliteSourceId(st.getText(0)),
+                attachmentEpoch = st.getLong(7),
+                initializationReconnectRequired = st.getLong(8)==1L,
                 bindingState = st.getText(1),
                 attachedUserId = st.getText(2),
                 schemaName = st.getText(3),
@@ -59,20 +63,27 @@ internal class OversqliteAttachmentStateStore(
     suspend fun persistState(
         state: OversqliteAttachmentState,
         statementCache: StatementCache? = null,
+        epochAlreadyAdvanced: Boolean = false,
     ) {
         requireValidOptionalOversqliteSourceId(state.currentSourceId)
         requireValidOptionalOversqliteSessionToken(state.pendingInitializationId)
         db.withPreparedStatement(
             sql = """
                 UPDATE _sync_attachment_state
-                SET current_source_id = ?,
-                    binding_state = ?,
-                    attached_user_id = ?,
-                    schema_name = ?,
-                    last_bundle_seq_seen = ?,
-                    rebuild_required = ?,
-                    pending_initialization_id = ?
+                SET current_source_id = ?1,
+                    binding_state = ?2,
+                    attached_user_id = ?3,
+                    schema_name = ?4,
+                    last_bundle_seq_seen = ?5,
+                    rebuild_required = ?6,
+                    pending_initialization_id = ?7,
+                    initialization_reconnect_required = ?8,
+                    attachment_epoch = attachment_epoch + CASE WHEN ?9 = 0 AND (current_source_id <> ?1 OR binding_state <> ?2 OR attached_user_id <> ?3) THEN 1 ELSE 0 END
                 WHERE singleton_key = 1
+                    -- An identical state is not rewritten; a ready reopen must leave the file unchanged.
+                    AND (current_source_id <> ?1 OR binding_state <> ?2 OR attached_user_id <> ?3 OR schema_name <> ?4
+                        OR last_bundle_seq_seen <> ?5 OR rebuild_required <> ?6 OR pending_initialization_id <> ?7
+                        OR initialization_reconnect_required <> ?8)
             """.trimIndent(),
             statementCache = statementCache,
         ) { st ->
@@ -83,13 +94,21 @@ internal class OversqliteAttachmentStateStore(
             st.bindLong(5, state.lastBundleSeqSeen)
             st.bindLong(6, if (state.rebuildRequired) 1 else 0)
             st.bindText(7, state.pendingInitializationId)
+            st.bindLong(8,if(state.initializationReconnectRequired)1 else 0)
+            st.bindLong(9, if (epochAlreadyAdvanced) 1 else 0)
             st.step()
         }
+        bindLocalBaselineContext(db)
+    }
+
+    suspend fun advanceAttachmentEpoch() {
+        db.execSQL("UPDATE _sync_attachment_state SET attachment_epoch=attachment_epoch+1 WHERE singleton_key=1")
     }
 
     suspend fun persistAnonymousState(
         sourceId: String,
         statementCache: StatementCache? = null,
+        epochAlreadyAdvanced: Boolean = false,
     ) {
         persistState(
             state = OversqliteAttachmentState(
@@ -97,6 +116,7 @@ internal class OversqliteAttachmentStateStore(
                 bindingState = attachmentBindingAnonymous,
             ),
             statementCache = statementCache,
+            epochAlreadyAdvanced = epochAlreadyAdvanced,
         )
     }
 
@@ -108,6 +128,7 @@ internal class OversqliteAttachmentStateStore(
         rebuildRequired: Boolean,
         pendingInitializationId: String,
         statementCache: StatementCache? = null,
+        epochAlreadyAdvanced: Boolean = false,
     ) {
         persistState(
             state = OversqliteAttachmentState(
@@ -120,6 +141,7 @@ internal class OversqliteAttachmentStateStore(
                 pendingInitializationId = pendingInitializationId,
             ),
             statementCache = statementCache,
+            epochAlreadyAdvanced = epochAlreadyAdvanced,
         )
     }
 
@@ -165,7 +187,8 @@ internal class OversqliteAttachmentStateStore(
                 SET last_bundle_seq_seen = CASE
                       WHEN last_bundle_seq_seen + 1 = ? THEN ?
                       ELSE last_bundle_seq_seen
-                    END
+                    END,
+                    pending_initialization_id='',initialization_reconnect_required=0
                 WHERE singleton_key = 1
             """.trimIndent(),
             statementCache = statementCache,

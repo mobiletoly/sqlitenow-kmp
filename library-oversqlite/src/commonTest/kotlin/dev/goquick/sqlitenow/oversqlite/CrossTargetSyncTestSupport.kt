@@ -6,6 +6,7 @@ import dev.goquick.sqlitenow.common.initializePlatformTestContext
 import dev.goquick.sqlitenow.common.platform
 import dev.goquick.sqlitenow.core.BundledSqliteConnectionProvider
 import dev.goquick.sqlitenow.core.SafeSQLiteConnection
+import dev.goquick.sqlitenow.core.TransactionMode
 import dev.goquick.sqlitenow.core.sqlite.use
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -32,7 +33,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 
 internal fun computeCommittedBundleHashForTest(rows: List<BundleRow>): String {
@@ -54,6 +58,32 @@ internal fun computeCommittedBundleHashForTest(rows: List<BundleRow>): String {
     return sha256Hex(canonicalizeJsonElement(JsonArray(logicalRows)).encodeToByteArray())
 }
 
+internal fun computePushRequestHashForTest(
+    rows: List<PushRequestRow>,
+    generation: SyncGeneration,
+): String = sha256Hex(
+    canonicalizeJsonElement(buildJsonObject {
+        put("generation_fingerprint", JsonPrimitive(generation.fingerprint))
+        put("generation_id", JsonPrimitive(generation.id))
+        put("rows", JsonArray(rows.mapIndexed { index, row ->
+            buildJsonObject {
+                put("row_ordinal", JsonPrimitive(index.toString()))
+                put("schema", JsonPrimitive(row.schema))
+                put("table", JsonPrimitive(row.table))
+                put("key", buildJsonObject {
+                    row.key.entries.sortedBy { it.key }.forEach { (key, value) ->
+                        put(key, JsonPrimitive(value))
+                    }
+                })
+                put("op", JsonPrimitive(row.op))
+                put("base_row_version", JsonPrimitive(row.baseRowVersion.toString()))
+                put("payload", row.payload ?: JsonNull)
+            }
+        }))
+        put("type", JsonPrimitive("oversync.generation-pinned-push-request.v1"))
+    }).encodeToByteArray(),
+)
+
 internal open class CrossTargetSyncTestSupport {
     private companion object {
         const val sourceIdHeaderName = "Oversync-Source-ID"
@@ -62,9 +92,9 @@ internal open class CrossTargetSyncTestSupport {
 
     private val ownedWebDatabaseNames = linkedSetOf<String>()
 
-    protected val json = Json { ignoreUnknownKeys = true }
+    protected val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    protected fun runOwnedWebDatabaseTest(testBody: suspend TestScope.() -> Unit) = runTest {
+    protected fun runOwnedWebDatabaseTest(timeout: kotlin.time.Duration = kotlin.time.Duration.parse("60s"), testBody: suspend TestScope.() -> Unit) = runTest(timeout=timeout) {
         var primaryFailure: Throwable? = null
         try {
             testBody()
@@ -129,27 +159,70 @@ internal open class CrossTargetSyncTestSupport {
         )
     }
 
+    // Internal bounded kernels remain testable without making customers drive slices.
+    protected suspend fun preparePushSlice(db: SafeSQLiteConnection, http: HttpClient, work: Long,
+        tables: List<SyncTable> = listOf(SyncTable("users", "id"), SyncTable("posts", "id"))): Result<PushPlan?> {
+        val config = OversqliteConfig(1, tables, "fixture", "main", maxSyncWorkUnitsPerInvocation = work)
+        val generation = OversqliteContractStore(db).readGeneration(1)
+        val validated = SyncRuntimeInitializer(config, TableInfoCache()).validateConfig(db).withGeneration(generation)
+        val state = RuntimeState(validated, AdmittedOversqliteContract("v1", generation, testWireLimits(), false),
+            "user-1", scalarText(db, "SELECT current_source_id FROM _sync_attachment_state"))
+        val operations = OversqliteClientOperationController(config, OversqliteClientResourceOwner(db, http), SnapshotDiagnosticsState()) {}
+        val local = OversqliteLocalStore(db, json) { validated }
+        val stage = OversqliteStageStore(db, local, OversqliteSyncStateStore(db) { local }, json, config, operations)
+        val step = 32L + validated.tables.sumOf { table ->
+            val info=validated.tableInfoByName.getValue(table.tableName)
+            4L+16L*info.columns.size+32L*info.foreignKeys.size
+        }
+        return operations.runExclusiveOperation { stage.preparePushPlanSlice(state) { step } }
+    }
+
+    protected suspend fun releasePushSlice(db: SafeSQLiteConnection, http: HttpClient, diagnostic: String): Result<Unit> {
+        val config = OversqliteConfig(1, listOf(SyncTable("users", "id")), "fixture", "main", maxSyncWorkUnitsPerInvocation = 8)
+        val operations = OversqliteClientOperationController(config, OversqliteClientResourceOwner(db, http), SnapshotDiagnosticsState()) {}
+        val local = OversqliteLocalStore(db, json) { error("cleanup does not read payloads") }
+        val stage = OversqliteStageStore(db, local, OversqliteSyncStateStore(db) { local }, json, config, operations)
+        return operations.runExclusiveOperation { stage.clearPushPlanForLifecycleSlice(false, diagnostic, OversqliteStageStore.PushCleanupIdentity()) }
+    }
+
     protected fun newClient(
         db: SafeSQLiteConnection,
         http: HttpClient,
-        uploadLimit: Int = 200,
-        downloadLimit: Int = 1000,
+        maxPushRows: Int = 200,
+        maxPushDecodedBytes: Long = 1L * 1024L * 1024L,
+        maxPullBundles: Int = 1000,
         resolver: Resolver = ServerWinsResolver,
         schema: String = "main",
+        syncTables: List<SyncTable> = listOf(
+            SyncTable("users", syncKeyColumnName = "id"),
+            SyncTable("posts", syncKeyColumnName = "id"),
+        ),
+        requestGzipEngine: OversqliteRequestGzipEngine = OversqliteRequestGzipEngine(::compressOversqliteRequestGzip),
+        workspaceEntries: Long = 100000, workspaceBytes: Long = 256L * 1024 * 1024,
+        workUnits: Long = 1000000,
+        leaseGroup: Any = Any(),
+        maxSnapshotChunkRows: Int = 1000,
+        maxSnapshotChunkDecodedBytes: Long = 4L * 1024L * 1024L,
     ): DefaultOversqliteClient {
-        return DefaultOversqliteClient(
+        return DefaultOversqliteClient.forOpening(
             db = db,
             config = OversqliteConfig(
-                schema = schema,
-                syncTables = listOf(
-                    SyncTable("users", syncKeyColumnName = "id"),
-                    SyncTable("posts", syncKeyColumnName = "id"),
+                generationId = 1, databaseId = "fixture", serviceId = schema,
+                maxSyncWorkspaceEntries = workspaceEntries, maxSyncWorkspaceBytes = workspaceBytes,
+                maxSyncWorkUnitsPerInvocation = workUnits,
+                syncTables = syncTables,
+                transferTargets = OversqliteTransferTargets(
+                    maxPushRows = maxPushRows,
+                    maxPushDecodedBytes = maxPushDecodedBytes,
+                    maxPullBundles = maxPullBundles,
+                    maxSnapshotChunkRows = maxSnapshotChunkRows,
+                    maxSnapshotChunkDecodedBytes = maxSnapshotChunkDecodedBytes,
                 ),
-                uploadLimit = uploadLimit,
-                downloadLimit = downloadLimit,
             ),
             http = http,
             resolver = resolver,
+            requestGzipEngine = requestGzipEngine,
+            leaseGroup = leaseGroup,
         )
     }
 
@@ -196,11 +269,20 @@ internal open class CrossTargetSyncTestSupport {
         }
     }
 
-    protected suspend fun scalarText(db: SafeSQLiteConnection, sql: String): String {
+    /**
+     * Reads a single text scalar. SQL NULL reads as the empty string on every driver: the JVM driver
+     * already yields that for NULL, while the native driver yields null, which the non-null return type
+     * turned into a NullPointerException (an empty aggregate such as group_concat over a detached table).
+     * Assertions that must distinguish NULL from '' use [scalarTextOrNull].
+     */
+    protected suspend fun scalarText(db: SafeSQLiteConnection, sql: String): String =
+        scalarTextOrNull(db, sql) ?: ""
+
+    protected suspend fun scalarTextOrNull(db: SafeSQLiteConnection, sql: String): String? {
         return db.withExclusiveAccess {
             db.prepare(sql).use { st ->
                 check(st.step())
-                st.getText(0)
+                if (st.isNull(0)) null else st.getText(0)
             }
         }
     }
@@ -218,33 +300,82 @@ internal open class CrossTargetSyncTestSupport {
     }
 
     protected class MockSyncServer {
-        private val json = Json { ignoreUnknownKeys = true }
+        internal var generationOverride: SyncGeneration? = null
+        internal val generationDiscoveryOverrides=mutableMapOf<String,SyncGeneration>()
+        internal var wireLimits = testWireLimits()
+        internal var beforePushResponse: (suspend () -> Unit)? = null
+        internal var beforePushCommit: (suspend () -> Unit)? = null
+        internal var beforePullResponse: (suspend () -> Unit)? = null
+        internal var remainingTransientPullFailures: Int = 0
+        internal var oversizedPullErrorBodyOnceForTest: Boolean = false
+        internal var beforeSnapshotChunkResponse: (suspend () -> Unit)? = null
+        internal var snapshotChunkTooSmallOnceForTest: Boolean = false
+        internal var beforeSnapshotChunkRequest: (suspend () -> Unit)? = null
+        internal var beforeSnapshotCreateRequest: (suspend () -> Unit)? = null
+        internal var beforeSnapshotCreateResponse: (suspend () -> Unit)? = null
+        internal var extraPushEffects: ((List<PushRequestRow>, Long) -> List<BundleRow>)? = null
+        internal var normalizePushEffects: ((List<BundleRow>) -> List<BundleRow>)? = null
+        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val connectJson = Json { ignoreUnknownKeys = true; encodeDefaults = false }
         private val liveRows = linkedMapOf<String, LiveRow>()
+        // Authoritative delete observations: the real server keeps a tombstone version that a
+        // later INSERT must name as its base; a stale UPDATE/DELETE against it conflicts as deleted.
+        private val tombstones = linkedMapOf<String, Long>()
         private val bundles = mutableListOf<StoredBundle>()
         private val committedBySourceBundle = linkedMapOf<String, StoredBundle>()
-        private val pushSessions = linkedMapOf<String, PushSession>()
+        private val terminalOutcomes = linkedMapOf<String, TerminalPushOutcome>()
+        private val terminalBytes = linkedMapOf<String, String>()
+        private val originalGenerations = linkedMapOf<String, SyncGeneration>()
+        private val latestAck = linkedMapOf<String, Pair<PushOperationBinding,PushOutcomeAckRequest>>()
+        val terminalStatuses = linkedMapOf<String,String>()
+        val resolveRequests = mutableListOf<PushOutcomeResolveRequest>()
+        val retainedRequests = mutableListOf<PushOutcomeRetainedRequest>()
+        val ackRequests = mutableListOf<PushOutcomeAckRequest>()
+        internal var beforeResolve: (suspend () -> Unit)? = null
+        internal var beforeAck: (suspend () -> Unit)? = null
+        internal var afterAck: (suspend () -> Unit)? = null
+        internal var outcomeResponseOverride: ((String) -> String)? = null
+        internal var applicationRejectionCode: String? = null
+        internal var rejectMutableAdmission = false
+        internal var retireOldGeneration = false
+        internal var unavailableSecondGeneration = false
+        internal var resolveCapacityUnavailable = false
+
         private val snapshotSessions = linkedMapOf<String, SnapshotSessionState>()
         private var scopeInitialized = false
         private var initializingSourceId: String? = null
         private var initializationId: String? = null
 
         var retainedBundleFloor: Long = 0
-        var uploadedChunkCount: Int = 0
         var conflictOverride: ((PushRequestRow, Long, kotlinx.serialization.json.JsonElement?) -> PushConflictDetails?)? = null
-        var sourceRetiredOnPushCreate: SourceRetiredResponse? = null
-        var sourceRetiredOnPushCommit: SourceRetiredResponse? = null
+        var sourceRetiredOnPush: SourceRetiredResponse? = null
+        // Sources the server no longer accepts for push, resolve or acknowledgment, mapped to the
+        // replacement it names. A replacement source is never refused by these fixtures.
+        val retiredSources = linkedMapOf<String, String>()
+        // Sources whose upload sequence the server cannot continue, mapped to the refusal code.
+        val sequenceRefusedSources = linkedMapOf<String, String>()
         var sourceRetiredOnSnapshotCreate: SourceRetiredResponse? = null
         var sourceReplacementInvalidOnSnapshotCreate: ErrorResponse? = null
         var bundleChangeWatchSupported: Boolean = false
         var protocolVersion: String = "v1"
+        val discoverySourceIds = mutableListOf<String>()
+        val connectSourceIds = mutableListOf<String>()
+        val requestTrace = mutableListOf<String>()
+        val pushBodies = mutableListOf<String>()
+
+        fun remoteRowsForBaselineTest(): Map<String, String> =
+            liveRows.values.associate { row -> "${row.table}/${canonicalKey(row.key)}" to row.payload.toString() }
         var registeredTableSpecs: List<RegisteredTableSpec> = testRegisteredTableSpecs("users", "posts")
         var connectRequestCount: Int = 0
         var pullRequestCount: Int = 0
-        var pushSessionCreateRequestCount: Int = 0
+        val pullMaxBundleRequests = mutableListOf<Int>()
+        var pushRequestCount: Int = 0
+        val snapshotChunkRequests = mutableListOf<Pair<String, Long>>()
+        fun expireSnapshotSessionForTest(id: String) { snapshotSessions.remove(id) }
+        fun snapshotSessionIdsForTest(): Set<String> = snapshotSessions.keys.toSet()
         var snapshotSessionCreateRequestCount: Int = 0
-        var cancelNextPushSessionCreate: Boolean = false
+        var cancelNextPush: Boolean = false
         var watchCloseCount: Int = 0
-        val capabilitySourceIds = mutableListOf<String>()
         val watchSourceIds = mutableListOf<String>()
         val watchAfterBundleSeqs = mutableListOf<Long>()
         val requestedSnapshotSourceReplacements = mutableListOf<SnapshotSourceReplacement>()
@@ -253,12 +384,18 @@ internal open class CrossTargetSyncTestSupport {
         private val heldWatchResponseChannels = mutableListOf<ByteChannel>()
 
         private var nextBundleSeq = 1L
-        private var nextPushId = 1L
         private var nextSnapshotId = 1L
         private var nextInitializationId = 1L
 
         fun newHttpClient(): HttpClient {
             return HttpClient(MockEngine { request ->
+                requestTrace += "${request.method.value} ${request.url.encodedPath}"
+                if (request.method.value == "GET" && request.url.encodedPath.startsWith("/sync/snapshot-sessions/")) {
+                    beforeSnapshotChunkRequest?.let { hook -> beforeSnapshotChunkRequest = null; hook() }
+                }
+                if (request.method.value == "POST" && request.url.encodedPath == "/sync/snapshot-sessions") {
+                    beforeSnapshotCreateRequest?.let { hook -> beforeSnapshotCreateRequest = null; hook() }
+                }
                 handle(request)
             }) {
                 install(ContentNegotiation) {
@@ -281,8 +418,17 @@ internal open class CrossTargetSyncTestSupport {
             holdNextWatchResponseOpen = true
         }
 
-        fun closeHeldWatchResponses() {
-            heldWatchResponseChannels.forEach { it.close() }
+        suspend fun sendHeldWatchBundleEvent(bundleSeq: Long) {
+            check(heldWatchResponseChannels.isNotEmpty()) { "no active held watch response" }
+            heldWatchResponseChannels.last().writeStringUtf8(
+                "event: bundle\ndata: {\"bundle_seq\":$bundleSeq}\n\n",
+            )
+        }
+
+        fun closeHeldWatchResponses(cause: Throwable? = null) {
+            heldWatchResponseChannels.forEach { channel ->
+                if (cause == null) channel.close() else channel.cancel(cause)
+            }
             watchCloseCount += heldWatchResponseChannels.size
             heldWatchResponseChannels.clear()
         }
@@ -293,7 +439,9 @@ internal open class CrossTargetSyncTestSupport {
                 val key = liveKey(row.table, row.key)
                 if (row.op == "DELETE") {
                     liveRows.remove(key)
+                    tombstones[key] = row.rowVersion
                 } else {
+                    tombstones.remove(key)
                     liveRows[key] = LiveRow(
                         table = row.table,
                         key = row.key,
@@ -313,11 +461,21 @@ internal open class CrossTargetSyncTestSupport {
             return bundleSeq
         }
 
+        fun pruneBundleHistoryForSnapshotTest() {
+            check(snapshotSessions.isEmpty()) { "finish the prior snapshot before pruning mock history" }
+            val latest = bundles.lastOrNull() ?: error("no bundle history to prune")
+            // Snapshot sessions read liveRows. Keep the stable sequence and a
+            // pruned-history response without retaining obsolete bundle trees.
+            retainedBundleFloor = latest.bundleSeq
+            bundles.clear()
+            bundles += latest.copy(rows = emptyList())
+        }
+
         suspend fun addRemoteBundleAndNotifyForTest(rows: List<BundleRow>) {
             val bundleSeq = addRemoteBundleForTest(rows)
             val body =
                 "event: bundle\n" +
-                    "data: {\"bundle_seq\":$bundleSeq,\"source_id\":\"remote-source\",\"source_bundle_id\":$bundleSeq}\n\n"
+                    "data: {\"bundle_seq\":$bundleSeq}\n\n"
             heldWatchResponseChannels
                 .filterNot { it.isClosedForWrite }
                 .forEach { channel ->
@@ -326,21 +484,19 @@ internal open class CrossTargetSyncTestSupport {
         }
 
         private suspend fun MockRequestHandleScope.handle(request: HttpRequestData) = when {
-            request.method.value == "GET" && request.url.encodedPath == "/sync/capabilities" ->
+            request.method.value == "GET" && (request.url.encodedPath == "/sync/generations/1" || request.url.encodedPath.removePrefix("/sync/generations/") in generationDiscoveryOverrides) ->
                 run {
-                    capabilitySourceIds += request.headers[sourceIdHeaderName].orEmpty()
-                    jsonResponse(
+                    discoverySourceIds += request.headers[sourceIdHeaderName].orEmpty()
+                    if(unavailableSecondGeneration && request.url.encodedPath=="/sync/generations/2") jsonResponse("""{"error":"unknown_schema_generation","message":"unavailable","retryable":false,"remediation":"upgrade_or_reconfigure_client","schema_generation_id":"2"}""",HttpStatusCode.Conflict)
+                    else if(retireOldGeneration && request.url.encodedPath=="/sync/generations/1") jsonResponse("""{"error":"retired_schema_generation","message":"retired","retryable":false,"remediation":"upgrade_application","schema_generation_id":"1"}""",HttpStatusCode.UpgradeRequired)
+                    else jsonResponse(
                         json.encodeToString(
-                            CapabilitiesResponse.serializer(),
-                            CapabilitiesResponse(
+                            GenerationDiscovery.serializer(),
+                            GenerationDiscovery(
                                 protocolVersion = protocolVersion,
-                                schemaVersion = 1,
-                                registeredTableSpecs = registeredTableSpecs,
-                                features = mapOf(
-                                    "connect_lifecycle" to true,
-                                    "bundle_change_watch" to bundleChangeWatchSupported,
-                                ),
-                                bundleLimits = testBundleCapabilitiesLimits(),
+                                generation = generationDiscoveryOverrides[request.url.encodedPath.removePrefix("/sync/generations/")] ?: generationOverride ?: testGeneration(registeredTableSpecs),
+                                limits = wireLimits,
+                                watchEnabled = bundleChangeWatchSupported,
                             ),
                         ),
                     )
@@ -348,33 +504,13 @@ internal open class CrossTargetSyncTestSupport {
 
             request.method.value == "POST" && request.url.encodedPath == "/sync/connect" -> {
                 connectRequestCount++
-                handleConnect(request)
+                if(rejectMutableAdmission) errorResponse("schema_generation_retired","retired",HttpStatusCode.Gone) else handleConnect(request)
             }
 
-            request.method.value == "POST" && request.url.encodedPath == "/sync/push-sessions" ->
-                handleCreatePushSession(request)
-
-            request.method.value == "POST" &&
-                request.url.encodedPath.startsWith("/sync/push-sessions/") &&
-                request.url.encodedPath.endsWith("/chunks") ->
-                handlePushChunk(request)
-
-            request.method.value == "POST" &&
-                request.url.encodedPath.startsWith("/sync/push-sessions/") &&
-                request.url.encodedPath.endsWith("/commit") ->
-                handlePushCommit(request)
-
-            request.method.value == "GET" &&
-                request.url.encodedPath.startsWith("/sync/committed-bundles/") &&
-                request.url.encodedPath.endsWith("/rows") ->
-                handleCommittedBundleRows(request)
-
-            request.method.value == "DELETE" &&
-                request.url.encodedPath.startsWith("/sync/push-sessions/") -> {
-                val pushId = request.url.encodedPath.removePrefix("/sync/push-sessions/")
-                pushSessions.remove(pushId)
-                jsonResponse("""{}""")
-            }
+            request.method.value == "POST" && request.url.encodedPath == "/sync/push" -> handlePush(request)
+            request.method.value == "POST" && request.url.encodedPath == "/sync/push-outcomes/resolve" -> handleResolve(request)
+            request.method.value == "POST" && request.url.encodedPath == "/sync/push-outcomes/retained" -> handleRetained(request)
+            request.method.value == "POST" && request.url.encodedPath == "/sync/push-outcomes/ack" -> handleAck(request)
 
             request.method.value == "POST" && request.url.encodedPath == "/sync/snapshot-sessions" -> {
                 snapshotSessionCreateRequestCount++
@@ -388,6 +524,7 @@ internal open class CrossTargetSyncTestSupport {
             request.method.value == "DELETE" &&
                 request.url.encodedPath.startsWith("/sync/snapshot-sessions/") -> {
                 val snapshotId = request.url.encodedPath.removePrefix("/sync/snapshot-sessions/")
+                require(snapshotSessions[snapshotId]?.sourceId == request.headers[sourceIdHeaderName]) { "snapshot retirement requires effective source" }
                 snapshotSessions.remove(snapshotId)
                 jsonResponse("""{}""")
             }
@@ -408,11 +545,12 @@ internal open class CrossTargetSyncTestSupport {
             try {
                 val connect = json.decodeFromString(ConnectRequest.serializer(), request.bodyText())
                 val sourceId = request.headers[sourceIdHeaderName].orEmpty()
+                connectSourceIds += sourceId
                 when {
                     scopeInitialized || bundles.isNotEmpty() -> {
                         scopeInitialized = true
                         jsonResponse(
-                            json.encodeToString(
+                            connectJson.encodeToString(
                                 ConnectResponse.serializer(),
                                 ConnectResponse(resolution = "remote_authoritative"),
                             ),
@@ -423,7 +561,7 @@ internal open class CrossTargetSyncTestSupport {
                         if (initializingSourceId == sourceId) {
                             if (connect.hasLocalPendingRows) {
                                 jsonResponse(
-                                    json.encodeToString(
+                                    connectJson.encodeToString(
                                         ConnectResponse.serializer(),
                                         ConnectResponse(
                                             resolution = "initialize_local",
@@ -437,7 +575,7 @@ internal open class CrossTargetSyncTestSupport {
                                 initializingSourceId = null
                                 initializationId = null
                                 jsonResponse(
-                                    json.encodeToString(
+                                    connectJson.encodeToString(
                                         ConnectResponse.serializer(),
                                         ConnectResponse(resolution = "initialize_empty"),
                                     ),
@@ -445,7 +583,7 @@ internal open class CrossTargetSyncTestSupport {
                             }
                         } else {
                             jsonResponse(
-                                json.encodeToString(
+                                connectJson.encodeToString(
                                     ConnectResponse.serializer(),
                                     ConnectResponse(
                                         resolution = "retry_later",
@@ -462,7 +600,7 @@ internal open class CrossTargetSyncTestSupport {
                         initializingSourceId = sourceId
                         initializationId = nextId
                         jsonResponse(
-                            json.encodeToString(
+                                connectJson.encodeToString(
                                 ConnectResponse.serializer(),
                                 ConnectResponse(
                                     resolution = "initialize_local",
@@ -476,7 +614,7 @@ internal open class CrossTargetSyncTestSupport {
                     else -> {
                         scopeInitialized = true
                         jsonResponse(
-                            json.encodeToString(
+                            connectJson.encodeToString(
                                 ConnectResponse.serializer(),
                                 ConnectResponse(resolution = "initialize_empty"),
                             ),
@@ -487,142 +625,64 @@ internal open class CrossTargetSyncTestSupport {
                 errorResponse("invalid_request", t.message ?: "connect failed")
             }
 
-        private suspend fun MockRequestHandleScope.handleCreatePushSession(
+        private suspend fun MockRequestHandleScope.handlePush(
             request: HttpRequestData,
-        ): io.ktor.client.request.HttpResponseData {
-            return try {
-                pushSessionCreateRequestCount++
-                if (cancelNextPushSessionCreate) {
-                    cancelNextPushSessionCreate = false
-                    throw CancellationException("cancelled push session request")
+        ): io.ktor.client.request.HttpResponseData = try {
+                pushRequestCount++
+                if (cancelNextPush) {
+                    cancelNextPush = false
+                    throw CancellationException("cancelled push request")
                 }
                 val body = request.bodyText()
-                val create = json.decodeFromString(PushSessionCreateRequest.serializer(), body)
+                pushBodies += body
+                val push = json.decodeFromString(CompletePushRequest.serializer(), body)
                 val sourceId = request.headers[sourceIdHeaderName].orEmpty()
-                sourceRetiredOnPushCreate?.let { retired ->
-                    return sourceRetiredResponse(retired)
+                sourceRetiredOnPush?.let { return sourceRetiredResponse(it) }
+                refusedSourceResponse(sourceId)?.let { return it }
+                val selectedGeneration = generationOverride ?: testGeneration(registeredTableSpecs)
+                originalGenerations[selectedGeneration.fingerprint]=selectedGeneration
+                val rows = OversqliteCompactCodec.decodeBundleRows(selectedGeneration, push.rows).map { row ->
+                    PushRequestRow(row.schema, row.table, row.key, row.op, row.rowVersion, row.payload)
+                }
+                val computedHash = computePushRequestHashForTest(rows, selectedGeneration)
+                if (computedHash != push.canonicalRequestHash) {
+                    return errorResponse("push_invalid", "canonical request hash mismatch")
+                }
+                val replayKey = "$sourceId\u0000${push.sourceBundleId}"
+                latestAck[sourceId]?.let { if(push.sourceBundleId<=it.second.sourceBundleId) return errorResponse("push_outcome_acknowledged","acked",HttpStatusCode.Gone) }
+                terminalOutcomes[replayKey]?.let { existing ->
+                    if(existing.canonicalRequestHash!=push.canonicalRequestHash || existing.initializationId!=push.initializationId)
+                        return errorResponse("push_outcome_mismatch","mismatch",HttpStatusCode.Conflict)
+                    return jsonResponse(checkNotNull(terminalBytes[replayKey]))
                 }
                 val expectedInitializationId = initializationId
-                if (expectedInitializationId != null) {
-                    if (create.initializationId == null) {
-                        return errorResponse("initialization_stale", "initialization_id is required", HttpStatusCode.Conflict)
-                    }
-                    if (create.initializationId != expectedInitializationId) {
-                        return errorResponse("initialization_stale", "initialization_id does not match active lease", HttpStatusCode.Conflict)
-                    }
-                } else if (create.initializationId != null) {
+                if (expectedInitializationId != null && push.initializationId != expectedInitializationId) {
+                    return errorResponse("initialization_stale", "initialization_id is required", HttpStatusCode.Conflict)
+                }
+                if (expectedInitializationId == null && push.initializationId != null) {
                     return errorResponse("initialization_stale", "scope is no longer initializing", HttpStatusCode.Conflict)
                 }
-                val existing = committedBySourceBundle["$sourceId\u0000${create.sourceBundleId}"]
-                if (existing != null) {
-                    jsonResponse(
-                        json.encodeToString(
-                            PushSessionCreateResponse.serializer(),
-                            PushSessionCreateResponse(
-                                status = "already_committed",
-                                bundleSeq = existing.bundleSeq,
-                                sourceId = existing.sourceId,
-                                sourceBundleId = existing.sourceBundleId,
-                                rowCount = existing.rows.size.toLong(),
-                                bundleHash = existing.bundleHash,
-                                canonicalRequestHash = existing.canonicalRequestHash,
-                            ),
-                        ),
-                    )
-                } else {
-                    val pushId = "00000000-0000-4000-8002-${(nextPushId++).toString().padStart(12, '0')}"
-                    pushSessions[pushId] = PushSession(
-                        pushId = pushId,
-                        sourceId = sourceId,
-                        sourceBundleId = create.sourceBundleId,
-                        plannedRowCount = create.plannedRowCount,
-                        canonicalRequestHash = create.canonicalRequestHash,
-                    )
-                    jsonResponse(
-                        json.encodeToString(
-                            PushSessionCreateResponse.serializer(),
-                            PushSessionCreateResponse(
-                                pushId = pushId,
-                                status = "staging",
-                                plannedRowCount = create.plannedRowCount,
-                                nextExpectedRowOrdinal = 0,
-                                canonicalRequestHash = create.canonicalRequestHash,
-                            ),
-                        ),
-                    )
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) {
-                    throw t
-                }
-                errorResponse("invalid_request", t.message ?: "push create failed")
-            }
-        }
-
-        private suspend fun MockRequestHandleScope.handlePushChunk(request: HttpRequestData) : io.ktor.client.request.HttpResponseData {
-            return try {
-                val pushId = request.url.encodedPath
-                    .removePrefix("/sync/push-sessions/")
-                    .substringBefore("/chunks")
-                val session = pushSessions[pushId]
-                    ?: return errorResponse("push_session_not_found", "unknown push session", HttpStatusCode.NotFound)
-                val chunk = json.decodeFromString(PushSessionChunkRequest.serializer(), request.bodyText())
-                if (chunk.startRowOrdinal != session.rows.size.toLong()) {
-                    return errorResponse("push_chunk_out_of_order", "expected ordinal ${session.rows.size}", HttpStatusCode.Conflict)
-                }
-                session.rows += chunk.rows
-                uploadedChunkCount++
-                jsonResponse(
-                    json.encodeToString(
-                        PushSessionChunkResponse.serializer(),
-                        PushSessionChunkResponse(pushId = pushId, nextExpectedRowOrdinal = session.rows.size.toLong()),
-                    ),
-                )
-            } catch (t: Throwable) {
-                errorResponse("invalid_request", t.message ?: "push chunk failed")
-            }
-        }
-
-        private suspend fun MockRequestHandleScope.handlePushCommit(request: HttpRequestData) : io.ktor.client.request.HttpResponseData {
-            return try {
-                val pushId = request.url.encodedPath
-                    .removePrefix("/sync/push-sessions/")
-                    .substringBefore("/commit")
-                val session = pushSessions[pushId]
-                    ?: return errorResponse("push_session_not_found", "unknown push session", HttpStatusCode.NotFound)
-                sourceRetiredOnPushCommit?.let { retired ->
-                    return sourceRetiredResponse(retired)
-                }
-
-                val existing = committedBySourceBundle["${session.sourceId}\u0000${session.sourceBundleId}"]
-                if (existing != null) {
-                    return jsonResponse(
-                        json.encodeToString(
-                            PushSessionCommitResponse.serializer(),
-                            PushSessionCommitResponse(
-                                bundleSeq = existing.bundleSeq,
-                                sourceId = existing.sourceId,
-                                sourceBundleId = existing.sourceBundleId,
-                                rowCount = existing.rows.size.toLong(),
-                                bundleHash = existing.bundleHash,
-                                canonicalRequestHash = existing.canonicalRequestHash,
-                            ),
-                        ),
-                    )
-                }
-
-                if (session.rows.size.toLong() != session.plannedRowCount) {
-                    return errorResponse("push_session_incomplete", "expected ${session.plannedRowCount} rows", HttpStatusCode.Conflict)
-                }
-
-                for (row in session.rows) {
+                beforePushCommit?.let { hook -> beforePushCommit = null; hook() }
+                applicationRejectionCode?.let { code -> return terminalRejection(sourceId,push,selectedGeneration,PushOutcomeRejection(code)) }
+                for (row in rows) {
                     val key = liveKey(row.table, row.key)
                     val liveRow = liveRows[key]
-                    val currentVersion = liveRow?.rowVersion ?: 0L
+                    val tombstoneVersion = if (liveRow == null) tombstones[key] else null
+                    val currentVersion = liveRow?.rowVersion ?: tombstoneVersion ?: 0L
                     val forcedConflict = conflictOverride?.invoke(row, currentVersion, liveRow?.payload)
                     if (forcedConflict != null) {
+                        // Conflict observations are authoritative history; subsequent commits must be newer.
+                        // The real server never skips a sequence, so the jump is filled with empty envelopes.
+                        while (nextBundleSeq <= forcedConflict.serverRowVersion) {
+                            val fillerSeq = nextBundleSeq++
+                            bundles += StoredBundle(
+                                bundleSeq = fillerSeq, sourceId = "mock-forced-history", sourceBundleId = fillerSeq,
+                                rows = emptyList(), bundleHash = computeCommittedBundleHash(emptyList()),
+                            )
+                        }
                         if (forcedConflict.serverRowDeleted) {
                             liveRows.remove(key)
+                            tombstones[key] = forcedConflict.serverRowVersion
                         } else if (forcedConflict.serverRow != null) {
                             liveRows[key] = LiveRow(
                                 table = row.table,
@@ -631,10 +691,10 @@ internal open class CrossTargetSyncTestSupport {
                                 payload = forcedConflict.serverRow,
                             )
                         }
-                        return pushConflictResponse(forcedConflict)
+                        return terminalRejection(sourceId,push,selectedGeneration,PushOutcomeRejection("push_conflict",wireConflict(forcedConflict)))
                     }
                     if (currentVersion != row.baseRowVersion) {
-                        return pushConflictResponse(
+                        return terminalRejection(sourceId,push,selectedGeneration,PushOutcomeRejection("push_conflict",wireConflict(
                             PushConflictDetails(
                                 schema = row.schema,
                                 table = row.table,
@@ -642,15 +702,15 @@ internal open class CrossTargetSyncTestSupport {
                                 op = row.op,
                                 baseRowVersion = row.baseRowVersion,
                                 serverRowVersion = currentVersion,
-                                serverRowDeleted = false,
+                                serverRowDeleted = tombstoneVersion != null,
                                 serverRow = liveRow?.payload,
                             ),
-                        )
+                        )))
                     }
                 }
 
                 val bundleSeq = nextBundleSeq++
-                val committedRows = session.rows.map { row ->
+                val committedRows = rows.map { row ->
                     BundleRow(
                         schema = row.schema,
                         table = row.table,
@@ -659,12 +719,17 @@ internal open class CrossTargetSyncTestSupport {
                         rowVersion = bundleSeq,
                         payload = row.payload,
                     )
+                }.let { effects ->
+                    val complete = effects + (extraPushEffects?.invoke(rows, bundleSeq) ?: emptyList())
+                    normalizePushEffects?.invoke(complete) ?: complete
                 }
                 committedRows.forEach { row ->
                     val key = liveKey(row.table, row.key)
                     if (row.op == "DELETE") {
                         liveRows.remove(key)
+                        tombstones[key] = row.rowVersion
                     } else {
+                        tombstones.remove(key)
                         liveRows[key] = LiveRow(
                             table = row.table,
                             key = row.key,
@@ -675,70 +740,104 @@ internal open class CrossTargetSyncTestSupport {
                 }
                 val stored = StoredBundle(
                     bundleSeq = bundleSeq,
-                    sourceId = session.sourceId,
-                    sourceBundleId = session.sourceBundleId,
+                    sourceId = sourceId,
+                    sourceBundleId = push.sourceBundleId,
                     rows = committedRows,
                     bundleHash = computeCommittedBundleHash(committedRows),
-                    canonicalRequestHash = session.canonicalRequestHash,
+                    canonicalRequestHash = push.canonicalRequestHash,
+                    initializationId = push.initializationId,
                 )
                 bundles += stored
-                committedBySourceBundle["${stored.sourceId}\u0000${stored.sourceBundleId}"] = stored
-                if (initializingSourceId == session.sourceId) {
+                committedBySourceBundle[replayKey] = stored
+                if (initializingSourceId == sourceId) {
                     scopeInitialized = true
                     initializingSourceId = null
                     initializationId = null
                 }
-                jsonResponse(
-                    json.encodeToString(
-                        PushSessionCommitResponse.serializer(),
-                        PushSessionCommitResponse(
-                            bundleSeq = stored.bundleSeq,
-                            sourceId = stored.sourceId,
-                            sourceBundleId = stored.sourceBundleId,
-                            rowCount = stored.rows.size.toLong(),
-                            bundleHash = stored.bundleHash,
-                            canonicalRequestHash = stored.canonicalRequestHash,
-                        ),
-                    ),
-                )
+                val response=completePushResponse(stored, selectedGeneration)
+                beforePushResponse?.let { hook -> beforePushResponse = null; hook() }
+                response
             } catch (t: Throwable) {
-                errorResponse("invalid_request", t.message ?: "push commit failed")
+                if (t is CancellationException) throw t
+                errorResponse("invalid_request", t.message ?: "push failed")
             }
+
+        private fun MockRequestHandleScope.completePushResponse(bundle: StoredBundle,generation: SyncGeneration) = publishOutcome(
+            TerminalPushOutcome(bundle.sourceId,generation.id,generation.fingerprint,bundle.sourceBundleId,bundle.canonicalRequestHash,bundle.initializationId,"committed","",
+                committed=CommittedPushEffect(bundle.bundleSeq,bundle.bundleHash,bundle.rows.size.toLong(),OversqliteCompactCodec.encodeBundleRows(generation,bundle.rows))),generation)
+
+        private fun wireConflict(local: PushConflictDetails)=local.copy(op=mapOf("INSERT" to "i","UPDATE" to "u","DELETE" to "d").getValue(local.op))
+
+        private suspend fun MockRequestHandleScope.terminalRejection(sourceId: String,push: CompletePushRequest,generation: SyncGeneration,rejection: PushOutcomeRejection): io.ktor.client.request.HttpResponseData {
+            val response=publishOutcome(TerminalPushOutcome(sourceId,generation.id,generation.fingerprint,push.sourceBundleId,push.canonicalRequestHash,push.initializationId,"rejected","",rejection=rejection),generation)
+            beforePushResponse?.let {beforePushResponse=null;it()}
+            return response
         }
 
-        private suspend fun MockRequestHandleScope.handleCommittedBundleRows(request: HttpRequestData) : io.ktor.client.request.HttpResponseData {
-            return try {
-                val bundleSeq = request.url.encodedPath
-                    .removePrefix("/sync/committed-bundles/")
-                    .substringBefore("/rows")
-                    .toLong()
-                val bundle = bundles.firstOrNull { it.bundleSeq == bundleSeq }
-                    ?: return errorResponse("bundle_not_found", "unknown bundle", HttpStatusCode.NotFound)
-                val afterRowOrdinal = request.url.parameters["after_row_ordinal"]?.toLongOrNull()
-                val maxRows = request.url.parameters["max_rows"]?.toIntOrNull() ?: 1000
-                val startIndex = if (afterRowOrdinal == null) 0 else (afterRowOrdinal + 1).toInt()
-                val rows = bundle.rows.drop(startIndex).take(maxRows)
-                val logicalAfter = afterRowOrdinal ?: -1L
-                val nextRowOrdinal = if (rows.isEmpty()) logicalAfter else logicalAfter + rows.size
-                jsonResponse(
-                    json.encodeToString(
-                        CommittedBundleRowsResponse.serializer(),
-                        CommittedBundleRowsResponse(
-                            bundleSeq = bundle.bundleSeq,
-                            sourceId = bundle.sourceId,
-                            sourceBundleId = bundle.sourceBundleId,
-                            rowCount = bundle.rows.size.toLong(),
-                            bundleHash = bundle.bundleHash,
-                            canonicalRequestHash = bundle.canonicalRequestHash,
-                            rows = rows,
-                            nextRowOrdinal = nextRowOrdinal,
-                            hasMore = startIndex + rows.size < bundle.rows.size,
-                        ),
-                    ),
-                )
-            } catch (t: Throwable) {
-                errorResponse("invalid_request", t.message ?: "bundle fetch failed")
+        private fun MockRequestHandleScope.publishOutcome(value: TerminalPushOutcome,generation: SyncGeneration): io.ktor.client.request.HttpResponseData {
+            originalGenerations[generation.fingerprint]=generation
+            val outcome=value.copy(outcomeHash=hashPushOutcome(value,generation))
+            val fields=json.encodeToJsonElement(outcome).jsonObject.toMutableMap()
+            if(outcome.committed==null)fields.remove("committed")
+            if(outcome.rejection==null)fields.remove("rejection")
+            else if(outcome.rejection.conflict==null) fields["rejection"]=buildJsonObject{put("code",JsonPrimitive(outcome.rejection.code))}
+            val raw=JsonObject(fields).toString()
+            val key="${outcome.sourceId}\u0000${outcome.sourceBundleId}"
+            terminalOutcomes[key]=outcome;terminalBytes[key]=raw;terminalStatuses[key]=outcome.status
+            val override=outcomeResponseOverride;outcomeResponseOverride=null
+            return jsonResponse(override?.invoke(raw) ?: raw)
+        }
+
+        private suspend fun MockRequestHandleScope.handleResolve(request: HttpRequestData): io.ktor.client.request.HttpResponseData {
+            val selected=decodeOutcomeResolve(request.bodyText());resolveRequests+=selected
+            val source=request.headers[sourceIdHeaderName].orEmpty()
+            beforeResolve?.let { beforeResolve=null;it() }
+            refusedSourceResponse(source)?.let { return it }
+            if(resolveCapacityUnavailable)return jsonResponse("""{"error":"history_projection_capacity_exceeded","message":"capacity unavailable","retryable":true,"remediation":"retry"}""",HttpStatusCode.ServiceUnavailable)
+            latestAck[source]?.let {if(selected.sourceBundleId<=it.second.sourceBundleId)return errorResponse("push_outcome_acknowledged","acked",HttpStatusCode.Gone)}
+            val key="$source\u0000${selected.sourceBundleId}"
+            terminalOutcomes[key]?.let { existing ->
+                if(existing.canonicalRequestHash!=selected.canonicalRequestHash || existing.initializationId!=selected.initializationId)
+                    return errorResponse("push_outcome_mismatch","mismatch",HttpStatusCode.Conflict)
+                return jsonResponse(checkNotNull(terminalBytes[key]))
             }
+            val generation=originalGenerations[request.headers["Oversync-Schema-Generation-Fingerprint"]] ?: generationOverride ?: testGeneration(registeredTableSpecs)
+            return publishOutcome(TerminalPushOutcome(source,generation.id,generation.fingerprint,selected.sourceBundleId,selected.canonicalRequestHash,selected.initializationId,"cancelled",""),generation)
+        }
+
+        // Sequence-only, read-only lookup of the owning source's retained outcome (r0001 section 3.2.1).
+        private suspend fun MockRequestHandleScope.handleRetained(request: HttpRequestData): io.ktor.client.request.HttpResponseData {
+            val selected=decodeOutcomeRetained(request.bodyText());retainedRequests+=selected
+            val source=request.headers[sourceIdHeaderName].orEmpty()
+            val acknowledged=latestAck[source]?.second?.sourceBundleId ?: 0L
+            if(selected.sourceBundleId<=acknowledged)return errorResponse("push_outcome_acknowledged","acked",HttpStatusCode.Gone)
+            val retained=terminalOutcomes.values.filter { it.sourceId==source }.minByOrNull { it.sourceBundleId }
+            if(retained==null)return errorResponse(
+                if(selected.sourceBundleId==acknowledged+1)"push_outcome_absent" else "source_sequence_out_of_order","nothing retained",HttpStatusCode.Conflict)
+            if(selected.sourceBundleId!=retained.sourceBundleId)return errorResponse("push_outcome_pending","pending",HttpStatusCode.Conflict)
+            if(request.headers["Oversync-Schema-Generation-ID"]!=retained.generationId || request.headers["Oversync-Schema-Generation-Fingerprint"]!=retained.generationFingerprint)
+                return errorResponse("push_outcome_mismatch","mismatch",HttpStatusCode.Conflict)
+            return jsonResponse(checkNotNull(terminalBytes["$source\u0000${retained.sourceBundleId}"]))
+        }
+
+        private suspend fun MockRequestHandleScope.handleAck(request: HttpRequestData): io.ktor.client.request.HttpResponseData {
+            val selected=decodeOutcomeAck(request.bodyText());ackRequests+=selected
+            val source=request.headers[sourceIdHeaderName].orEmpty()
+            beforeAck?.let { beforeAck=null;it() }
+            refusedSourceResponse(source)?.let { return it }
+            val key="$source\u0000${selected.sourceBundleId}"
+            val outcome=terminalOutcomes[key]
+            if(outcome!=null) {
+                require(outcome.canonicalRequestHash==selected.canonicalRequestHash && outcome.outcomeHash==selected.outcomeHash)
+                require(request.headers["Oversync-Schema-Generation-ID"]==outcome.generationId && request.headers["Oversync-Schema-Generation-Fingerprint"]==outcome.generationFingerprint)
+                latestAck[source]=PushOperationBinding(source,outcome.generationId,outcome.generationFingerprint,outcome.sourceBundleId,outcome.canonicalRequestHash,outcome.initializationId) to selected
+                terminalOutcomes.remove(key);terminalBytes.remove(key)
+            } else {
+                val latest=checkNotNull(latestAck[source]);require(latest.second==selected)
+                require(request.headers["Oversync-Schema-Generation-ID"]==latest.first.generationId && request.headers["Oversync-Schema-Generation-Fingerprint"]==latest.first.generationFingerprint)
+            }
+            afterAck?.let {afterAck=null;it()}
+            return respond("",HttpStatusCode.NoContent)
         }
 
         private suspend fun MockRequestHandleScope.handleCreateSnapshotSession(
@@ -759,26 +858,33 @@ internal open class CrossTargetSyncTestSupport {
             sourceRetiredOnSnapshotCreate?.let { retired ->
                 return sourceRetiredResponse(retired)
             }
+            // The real server admits a replacement only for the authenticated source, and refuses it while
+            // that source still retains an unacknowledged push outcome (r0001 sections 5 and 6.4 step 3).
+            // Neither refusal creates a session. This mock models the refusals only; it does not retire the
+            // previous source when it admits the replacement.
+            createRequest?.sourceReplacement?.let { replacement ->
+                if (replacement.previousSourceId != request.headers[sourceIdHeaderName])
+                    return errorResponse("snapshot_session_invalid", "previous_source_id must match authenticated source_id")
+                if (terminalOutcomes.values.any { it.sourceId == replacement.previousSourceId })
+                    return errorResponse("push_outcome_pending", "previous source retains an unacknowledged push outcome", HttpStatusCode.Conflict)
+            }
             val snapshotRows = currentSnapshotRows()
             val snapshotId = "snapshot-${nextSnapshotId++}"
             val stableBundleSeq = bundles.lastOrNull()?.bundleSeq ?: if (scopeInitialized) 0L else 0L
+            if (createRequest?.recovery?.minimumBundleSeq?.let { it > stableBundleSeq } == true)
+                return errorResponse("recovery_floor_ahead", "minimum boundary is ahead", HttpStatusCode.Conflict)
+            val effectiveSource = createRequest?.sourceReplacement?.newSourceId ?: request.headers[sourceIdHeaderName].orEmpty()
             snapshotSessions[snapshotId] = SnapshotSessionState(
                 snapshotId = snapshotId,
                 snapshotBundleSeq = stableBundleSeq,
+                sourceId = createRequest?.sourceReplacement?.newSourceId ?: request.headers[sourceIdHeaderName].orEmpty(),
                 rows = snapshotRows,
             )
-            jsonResponse(
-                json.encodeToString(
-                    SnapshotSession.serializer(),
-                    SnapshotSession(
-                        snapshotId = snapshotId,
-                        snapshotBundleSeq = stableBundleSeq,
-                        rowCount = snapshotRows.size.toLong(),
-                        byteCount = snapshotRowsWireBytes(json, snapshotRows),
-                        expiresAt = "2099-01-01T00:00:00Z",
-                    ),
-                ),
-            )
+            beforeSnapshotCreateResponse?.let { hook -> beforeSnapshotCreateResponse = null; hook() }
+            val sealed=sealedSnapshotForTest(generationOverride ?: testGeneration(registeredTableSpecs),effectiveSource,snapshotId,stableBundleSeq,snapshotRows,createRequest?.recovery)
+            val fields=json.encodeToJsonElement(SnapshotSession.serializer(),sealed).jsonObject.toMutableMap()
+            if(sealed.recovery==null)fields.remove("recovery")
+            jsonResponse(JsonObject(fields).toString())
         } catch (t: Throwable) {
             errorResponse("invalid_request", t.message ?: "snapshot create failed")
         }
@@ -787,24 +893,38 @@ internal open class CrossTargetSyncTestSupport {
             return try {
                 val snapshotId = request.url.encodedPath.removePrefix("/sync/snapshot-sessions/")
                 val session = snapshotSessions[snapshotId]
-                    ?: return errorResponse("snapshot_not_found", "unknown snapshot", HttpStatusCode.NotFound)
+                    ?: return errorResponse("snapshot_session_not_found", "unknown snapshot", HttpStatusCode.NotFound)
+                require(session.sourceId == request.headers[sourceIdHeaderName]) { "snapshot chunks require effective source" }
                 val afterRowOrdinal = request.url.parameters["after_row_ordinal"]?.toLongOrNull() ?: 0L
+                snapshotChunkRequests += snapshotId to afterRowOrdinal
+                if (snapshotChunkTooSmallOnceForTest) {
+                    snapshotChunkTooSmallOnceForTest = false
+                    val requested = checkNotNull(request.url.parameters["max_bytes"]).toLong()
+                    return jsonResponse(json.encodeToString(ErrorResponse.serializer(), ErrorResponse(
+                        error = "snapshot_chunk_too_small", message = "synthetic one-row fallback",
+                        requiredDecodedBodyBytes = requested + 1L)), HttpStatusCode.BadRequest)
+                }
                 val maxRows = request.url.parameters["max_rows"]?.toIntOrNull() ?: 1000
                 val startIndex = afterRowOrdinal.toInt()
                 val rows = session.rows.drop(startIndex).take(maxRows)
-                jsonResponse(
-                    json.encodeToString(
-                        SnapshotChunkResponse.serializer(),
-                        SnapshotChunkResponse(
-                            snapshotId = snapshotId,
-                            snapshotBundleSeq = session.snapshotBundleSeq,
-                            rows = rows,
-                            nextRowOrdinal = afterRowOrdinal + rows.size,
-                            hasMore = startIndex + rows.size < session.rows.size,
-                            byteCount = snapshotRowsWireBytes(json, rows),
-                        ),
-                    ),
-                )
+                val selectedGeneration = generationOverride ?: testGeneration(registeredTableSpecs)
+                val bundleRows = rows.map { row ->
+                    BundleRow(row.schema, row.table, row.key, "INSERT", row.rowVersion, row.payload)
+                }
+                beforeSnapshotChunkResponse?.let { hook -> beforeSnapshotChunkResponse = null; hook() }
+                jsonResponse(buildJsonObject {
+                    put("rows", OversqliteCompactCodec.encodeBundleRows(
+                        generation = selectedGeneration,
+                        rows = bundleRows,
+                        firstOrdinal = afterRowOrdinal + 1L,
+                        snapshot = true,
+                    ))
+                    put("next_row_ordinal", JsonPrimitive(afterRowOrdinal + rows.size))
+                    put("has_more", JsonPrimitive(startIndex + rows.size < session.rows.size))
+                    put("logical_byte_count", JsonPrimitive(
+                        OversqliteCompactCodec.snapshotLogicalByteCount(selectedGeneration, bundleRows),
+                    ))
+                }.toString())
             } catch (t: Throwable) {
                 errorResponse("invalid_request", t.message ?: "snapshot fetch failed")
             }
@@ -815,6 +935,7 @@ internal open class CrossTargetSyncTestSupport {
                 pullRequestCount++
                 val afterBundleSeq = request.url.parameters["after_bundle_seq"]?.toLongOrNull() ?: 0L
                 val maxBundles = request.url.parameters["max_bundles"]?.toIntOrNull() ?: 1000
+                pullMaxBundleRequests += maxBundles
                 val targetBundleSeq = request.url.parameters["target_bundle_seq"]?.toLongOrNull() ?: 0L
                 val stableBundleSeq = bundles.lastOrNull()?.bundleSeq ?: 0L
                 if (stableBundleSeq > afterBundleSeq && afterBundleSeq < retainedBundleFloor) {
@@ -828,28 +949,34 @@ internal open class CrossTargetSyncTestSupport {
                     targetBundleSeq > 0L -> minOf(targetBundleSeq, stableBundleSeq)
                     else -> stableBundleSeq
                 }
+                val selectedGeneration = generationOverride ?: testGeneration(registeredTableSpecs)
                 val selected = bundles
                     .filter { it.bundleSeq > afterBundleSeq && it.bundleSeq <= target }
                     .take(maxBundles)
-                    .map { bundle ->
-                        Bundle(
-                            bundleSeq = bundle.bundleSeq,
-                            sourceId = bundle.sourceId,
-                            sourceBundleId = bundle.sourceBundleId,
-                            rows = bundle.rows,
-                        )
-                    }
+                    .toList()
                 val lastReturned = selected.lastOrNull()?.bundleSeq ?: afterBundleSeq
-                jsonResponse(
-                    json.encodeToString(
-                        PullResponse.serializer(),
-                        PullResponse(
-                            stableBundleSeq = target,
-                            bundles = selected,
-                            hasMore = lastReturned < target,
-                        ),
-                    ),
-                )
+                beforePullResponse?.let { hook -> beforePullResponse = null; hook() }
+                if (oversizedPullErrorBodyOnceForTest) {
+                    oversizedPullErrorBodyOnceForTest = false
+                    return errorResponse("bad_gateway", "x".repeat(70_000), HttpStatusCode.BadGateway)
+                }
+                if (remainingTransientPullFailures > 0) {
+                    remainingTransientPullFailures--
+                    return errorResponse(
+                        "server_unavailable", "injected transient pull failure", HttpStatusCode.ServiceUnavailable,
+                    )
+                }
+                jsonResponse(buildJsonObject {
+                    put("stable_bundle_seq", JsonPrimitive(target))
+                    put("bundles", JsonArray(selected.map { bundle -> buildJsonObject {
+                        put("bundle_seq", JsonPrimitive(bundle.bundleSeq))
+                        put("source_id", JsonPrimitive(bundle.sourceId))
+                        put("source_bundle_id", JsonPrimitive(bundle.sourceBundleId))
+                        put("bundle_hash", JsonPrimitive(bundle.bundleHash))
+                        put("rows", OversqliteCompactCodec.encodeBundleRows(selectedGeneration, bundle.rows))
+                    }}))
+                    put("has_more", JsonPrimitive(lastReturned < target))
+                }.toString())
             } catch (t: Throwable) {
                 errorResponse("invalid_request", t.message ?: "pull failed")
             }
@@ -904,7 +1031,7 @@ internal open class CrossTargetSyncTestSupport {
                 changedBundles.joinToString(separator = "\n\n", postfix = "\n\n") { bundle ->
                     """
                     event: bundle
-                    data: {"bundle_seq":${bundle.bundleSeq},"source_id":"${bundle.sourceId}","source_bundle_id":${bundle.sourceBundleId}}
+                    data: {"bundle_seq":${bundle.bundleSeq}}
                     """.trimIndent()
                 }
             }
@@ -932,6 +1059,14 @@ internal open class CrossTargetSyncTestSupport {
         }
 
         private fun computeCommittedBundleHash(rows: List<BundleRow>): String = computeCommittedBundleHashForTest(rows)
+
+        private fun snapshotLogicalByteCount(rows: List<SnapshotRow>): Long {
+            val selectedGeneration = generationOverride ?: testGeneration(registeredTableSpecs)
+            return OversqliteCompactCodec.snapshotLogicalByteCount(
+                selectedGeneration,
+                rows.map { BundleRow(it.schema, it.table, it.key, "INSERT", it.rowVersion, it.payload) },
+            )
+        }
 
         private fun liveKey(table: String, key: SyncKey): String = "$table\u0000${canonicalKey(key)}"
 
@@ -972,6 +1107,14 @@ internal open class CrossTargetSyncTestSupport {
             status = HttpStatusCode.Conflict,
         )
 
+        /** The real server refuses every upload operation of a source it retired or cannot sequence. */
+        private fun MockRequestHandleScope.refusedSourceResponse(sourceId: String): io.ktor.client.request.HttpResponseData? =
+            retiredSources[sourceId]?.let { replacement ->
+                sourceRetiredResponse(SourceRetiredResponse("source_retired", "source is retired", sourceId, replacement))
+            } ?: sequenceRefusedSources[sourceId]?.let { code ->
+                errorResponse(code, "source sequence refused", HttpStatusCode.Conflict)
+            }
+
         private fun MockRequestHandleScope.sourceRetiredResponse(
             retired: SourceRetiredResponse,
         ) = jsonResponse(
@@ -986,15 +1129,6 @@ internal open class CrossTargetSyncTestSupport {
             val payload: kotlinx.serialization.json.JsonElement,
         )
 
-        private data class PushSession(
-            val pushId: String,
-            val sourceId: String,
-            val sourceBundleId: Long,
-            val plannedRowCount: Long,
-            val canonicalRequestHash: String,
-            val rows: MutableList<PushRequestRow> = mutableListOf(),
-        )
-
         private data class StoredBundle(
             val bundleSeq: Long,
             val sourceId: String,
@@ -1002,11 +1136,13 @@ internal open class CrossTargetSyncTestSupport {
             val rows: List<BundleRow>,
             val bundleHash: String,
             val canonicalRequestHash: String = "",
+            val initializationId: String? = null,
         )
 
         private data class SnapshotSessionState(
             val snapshotId: String,
             val snapshotBundleSeq: Long,
+            val sourceId: String,
             val rows: List<SnapshotRow>,
         )
 

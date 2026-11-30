@@ -1,7 +1,7 @@
 package dev.goquick.sqlitenow.oversqlite.realserver
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.runBlocking
+import dev.goquick.sqlitenow.oversqlite.realserver.runEnabledRealServerTest as runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,7 +61,7 @@ class RealServerBlobAndCascadeTest {
     }
 
     private suspend fun assertBlobState(
-        db: dev.goquick.sqlitenow.core.SafeSQLiteConnection,
+        db: RealServerDatabase,
         vararg rows: BlobPairRow,
     ) {
         assertEquals(2L, scalarLong(db, "SELECT COUNT(*) FROM files"))

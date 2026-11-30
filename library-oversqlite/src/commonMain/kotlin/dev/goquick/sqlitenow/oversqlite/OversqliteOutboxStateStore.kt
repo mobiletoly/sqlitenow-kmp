@@ -18,10 +18,12 @@ package dev.goquick.sqlitenow.oversqlite
 import androidx.sqlite.async.step
 import dev.goquick.sqlitenow.core.SafeSQLiteConnection
 import dev.goquick.sqlitenow.core.sqlite.use
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal const val outboxStateNone = "none"
 internal const val outboxStatePrepared = "prepared"
-internal const val outboxStateCommittedRemote = "committed_remote"
+internal const val outboxStateRejected = "rejected"
 
 internal data class OversqliteOutboxBundleState(
     val state: String = outboxStateNone,
@@ -30,8 +32,6 @@ internal data class OversqliteOutboxBundleState(
     val initializationId: String = "",
     val canonicalRequestHash: String = "",
     val rowCount: Long = 0,
-    val remoteBundleHash: String = "",
-    val remoteBundleSeq: Long = 0,
 )
 
 internal data class OversqliteOutboxRow(
@@ -45,6 +45,7 @@ internal data class OversqliteOutboxRow(
     val baseRowVersion: Long,
     val localPayload: String?,
     val wirePayload: String?,
+    val base: HistoricalBase,
 )
 
 internal data class PreparedOutboxReplayRow(
@@ -66,9 +67,7 @@ internal class OversqliteOutboxStateStore(
                        source_bundle_id,
                        initialization_id,
                        canonical_request_hash,
-                       row_count,
-                       remote_bundle_hash,
-                       remote_bundle_seq
+                       row_count
                 FROM _sync_outbox_bundle
                 WHERE singleton_key = 1
             """.trimIndent(),
@@ -87,8 +86,6 @@ internal class OversqliteOutboxStateStore(
                 initializationId = requireValidOptionalOversqliteSessionToken(st.getText(3)),
                 canonicalRequestHash = st.getText(4),
                 rowCount = st.getLong(5),
-                remoteBundleHash = st.getText(6),
-                remoteBundleSeq = st.getLong(7),
             )
         }
     }
@@ -111,9 +108,7 @@ internal class OversqliteOutboxStateStore(
                     source_bundle_id = ?,
                     initialization_id = ?,
                     canonical_request_hash = ?,
-                    row_count = ?,
-                    remote_bundle_hash = ?,
-                    remote_bundle_seq = ?
+                    row_count = ?
                 WHERE singleton_key = 1
             """.trimIndent(),
             statementCache = statementCache,
@@ -124,8 +119,6 @@ internal class OversqliteOutboxStateStore(
             st.bindText(4, state.initializationId)
             st.bindText(5, state.canonicalRequestHash)
             st.bindLong(6, state.rowCount)
-            st.bindText(7, state.remoteBundleHash)
-            st.bindLong(8, state.remoteBundleSeq)
             st.step()
         }
     }
@@ -143,7 +136,7 @@ internal class OversqliteOutboxStateStore(
                        op,
                        base_row_version,
                        local_payload,
-                       wire_payload
+                       wire_payload,base_kind,base_payload,base_provenance
                 FROM _sync_outbox_rows
                 ORDER BY source_bundle_id, row_ordinal
                 """.trimIndent(),
@@ -162,6 +155,7 @@ internal class OversqliteOutboxStateStore(
                                 baseRowVersion = st.getLong(7),
                                 localPayload = if (st.isNull(8)) null else st.getText(8),
                                 wirePayload = if (st.isNull(9)) null else st.getText(9),
+                                base=HistoricalBase(st.getText(10),if(st.isNull(11)) null else st.getText(11),st.getText(12)),
                             ),
                         )
                     }
@@ -227,12 +221,57 @@ internal class OversqliteOutboxStateStore(
         }
     }
 
-    suspend fun clearBundleAndRows(statementCache: StatementCache? = null) {
-        clearRows(statementCache)
+    suspend fun clearBundleAndRows(statementCache: StatementCache? = null, pagedSettlement: Boolean = false, terminalDisposition: Boolean = false) {
+        val current=loadBundleState()
+        if(terminalDisposition && current.state==outboxStatePrepared) markUploadDisposition(db,statementCache)
+        else requireUploadRelease(db)
+        if (pagedSettlement) {
+            // Settlement prepaid this cleanup in its atomic work bound. Pages
+            // keep cancellation observable; its enclosing writer owns rollback.
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                db.withPreparedStatement("DELETE FROM _sync_outbox_rows WHERE rowid IN (SELECT rowid FROM _sync_outbox_rows ORDER BY rowid LIMIT 128)", statementCache = statementCache) { it.step() }
+                val remaining = db.withPreparedStatement("SELECT EXISTS(SELECT 1 FROM _sync_outbox_rows LIMIT 1)", statementCache = statementCache) { check(it.step()); it.getLong(0) != 0L }
+                if (!remaining) break
+            }
+        } else clearRows(statementCache)
         persistBundleState(
             state = OversqliteOutboxBundleState(),
             statementCache = statementCache,
         )
+    }
+
+    // Called inside the existing policy writer; admit all capture copies before
+    // loading them, then reuse the same original-base/current-intent requeue.
+    suspend fun requeueRejectedIntent(config: OversqliteConfig,generationId: Long=config.generationId) {
+        check(loadBundleState().state==outboxStateRejected)
+        val generation=OversqliteContractStore(db).readGeneration(generationId)
+        val oldConfig=config.copy(generationId=generationId,syncTables=generation.tables.map {SyncTable(it.table,syncKeyColumns=it.syncKeyColumns)})
+        val validated=SyncRuntimeInitializer(oldConfig,TableInfoCache()).validateConfig(db).withGeneration(generation)
+        val local=OversqliteLocalStore(db,kotlinx.serialization.json.Json) {validated}
+        val sync=OversqliteSyncStateStore(db) {local}
+        val workspace=OversqliteWorkspace(db,config)
+        val bytes=db.scalarLong("""SELECT COALESCE(sum(2048+length(CAST(COALESCE(local_payload,'') AS BLOB))+length(CAST(COALESCE(wire_payload,'') AS BLOB))+length(CAST(COALESCE(base_payload,'') AS BLOB))+length(CAST(base_provenance AS BLOB))+length(CAST(key_json AS BLOB))+length(CAST(wire_key_json AS BLOB))),0) FROM _sync_outbox_rows""")
+        workspace.check("rejected intent",WorkspaceCharge(32*countRows(),workspace.scale("rejected intent",bytes,64)+65536))
+        for(row in loadRows()) sync.requeueOriginalIntent(row.schemaName,row.tableName,row.keyJson,row.op,row.baseRowVersion,row.localPayload,row.base)
+    }
+
+    suspend fun retainRejected() {
+        check(loadBundleState().state==outboxStatePrepared) { "rejection requires frozen ownership" }
+        markUploadDisposition(db)
+        db.execSQL("UPDATE _sync_outbox_bundle SET state='rejected' WHERE singleton_key=1")
+    }
+
+    /**
+     * Releases the frozen request, its journal and any acknowledgment obligation bound to a source the
+     * server has replaced. Replacement is admitted only while that source holds no unacknowledged
+     * outcome, so none of them can be needed again. The caller has already requeued or dropped the
+     * intent these rows carried.
+     */
+    suspend fun releaseRetiredSourceUpload(statementCache: StatementCache? = null) {
+        db.withPreparedStatement("DELETE FROM _sync_upload_journal WHERE singleton_key=1", statementCache) { it.step() }
+        clearRows(statementCache)
+        persistBundleState(OversqliteOutboxBundleState(), statementCache)
     }
 
     suspend fun rebindBundleSource(
@@ -275,9 +314,9 @@ internal class OversqliteOutboxStateStore(
                 sql = """
                     INSERT INTO _sync_outbox_rows(
                       source_bundle_id, row_ordinal, schema_name, table_name, key_json,
-                      wire_key_json, op, base_row_version, local_payload, wire_payload
+                      wire_key_json, op, base_row_version, local_payload, wire_payload,base_kind,base_payload,base_provenance
                     )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
                 statementCache = statementCache,
             ) { st ->
@@ -291,6 +330,9 @@ internal class OversqliteOutboxStateStore(
                 st.bindLong(8, row.baseRowVersion)
                 if (row.localPayload == null) st.bindNull(9) else st.bindText(9, row.localPayload)
                 if (row.wirePayload == null) st.bindNull(10) else st.bindText(10, row.wirePayload)
+                st.bindText(11,row.base.kind)
+                if(row.base.payload==null) st.bindNull(12) else st.bindText(12,row.base.payload)
+                st.bindText(13,row.base.provenance)
                 st.step()
             }
         }

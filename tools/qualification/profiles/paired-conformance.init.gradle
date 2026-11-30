@@ -1,0 +1,59 @@
+// Record the inputs of the test JVM that actually executes the paired contract.
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+import org.gradle.api.tasks.testing.Test
+
+String fileHash(File file) {
+    def hash = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { stream ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = stream.read(buffer)) != -1) {
+            hash.update(buffer, 0, count)
+        }
+    }
+    return hash.digest().encodeHex().toString()
+}
+
+Map classpathEntry(File file) {
+    if (!file.exists()) return [name: file.name, kind: "absent"]
+    if (file.isFile()) return [name: file.name, kind: "file", sha256: fileHash(file)]
+    def contents = new TreeMap()
+    file.eachFileRecurse(groovy.io.FileType.FILES) { member ->
+        contents[file.toPath().relativize(member.toPath()).toString()] = fileHash(member)
+    }
+    def hash = MessageDigest.getInstance("SHA-256").digest(JsonOutput.toJson(contents).getBytes("UTF-8"))
+    return [name: file.name, kind: "directory", sha256: hash.encodeHex().toString()]
+}
+
+allprojects {
+    tasks.withType(Test).configureEach { test ->
+        if (test.path == ":library-oversqlite:oversqliteCrossRepoConformanceJvm") {
+            test.doFirst {
+                def launcher = test.javaLauncher.get()
+                def go = new File((test.systemProperties["goOversyncRepo"] ?: test.environment["GO_OVERSYNC_REPO"]).toString()).canonicalFile
+                def corpus = new File(test.environment["OVERSQLITE_CONTRACTS_ROOT"].toString()).canonicalFile
+                def result = [
+                    goRoot: go.path, corpusRoot: corpus.path,
+                    goModSha256: fileHash(new File(go, "go.mod")),
+                    swaggerSha256: fileHash(new File(go, "swagger/two_way_sync.yaml")),
+                    corpusManifestSha256: fileHash(new File(corpus, "MANIFEST.sha256")),
+                    recoveryPinsSha256: fileHash(new File(corpus, "recovery/authority-pins.json")),
+                    task: test.path,
+                    rerun: gradle.startParameter.rerunTasks ? "full" :
+                        (gradle.startParameter.taskRequests.any { it.args.contains("--rerun") } ? "task" : "none"),
+                    gradle: gradle.gradleVersion,
+                    daemonJava: System.getProperty("java.runtime.version"),
+                    testJava: launcher.metadata.javaRuntimeVersion,
+                    testJavaVendor: launcher.metadata.vendor,
+                    testJavaReleaseSha256: fileHash(launcher.metadata.installationPath.file("release").asFile),
+                    classpath: test.classpath.files.collect { classpathEntry(it) },
+                    testClasses: test.testClassesDirs.files.collect { classpathEntry(it) }
+                ]
+                def dir = new File(System.getenv("SQLITENOW_CONFORMANCE_EVIDENCE"))
+                dir.mkdirs()
+                new File(dir, "runtime.json").text = JsonOutput.prettyPrint(JsonOutput.toJson(result)) + "\n"
+            }
+        }
+    }
+}

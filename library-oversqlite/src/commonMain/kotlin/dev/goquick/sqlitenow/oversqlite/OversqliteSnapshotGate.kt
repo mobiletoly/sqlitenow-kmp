@@ -17,6 +17,18 @@ package dev.goquick.sqlitenow.oversqlite
 
 import dev.goquick.sqlitenow.core.SafeSQLiteConnection
 import dev.goquick.sqlitenow.core.TransactionMode
+import androidx.sqlite.async.step
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+
+/**
+ * Marks the rotated source-recovery rebuild, the one snapshot owner allowed to hold pending intent.
+ * Every other snapshot path keeps the strict clean gate, because only this rebuild carries the
+ * intent onto the installed snapshot instead of settling it under a source the server refuses.
+ */
+internal object SourceRecoveryIntentAdmission : CoroutineContext.Element, CoroutineContext.Key<SourceRecoveryIntentAdmission> {
+    override val key: CoroutineContext.Key<*> get() = this
+}
 
 internal data class SnapshotOutboxFingerprint(
     val state: String,
@@ -24,8 +36,6 @@ internal data class SnapshotOutboxFingerprint(
     val sourceBundleId: Long,
     val canonicalRequestHash: String,
     val rowCount: Long,
-    val remoteBundleSeq: Long,
-    val remoteBundleHash: String,
     val actualRowCount: Long,
 )
 
@@ -41,9 +51,11 @@ internal data class SnapshotApplyGuard(
     val lifecycle: SnapshotLifecycleFingerprint,
     val remoteReplace: Boolean,
     val remoteTargetUserId: String,
+    val automaticPin: AutomaticRecoveryPin? = null,
 )
 
 internal class OversqliteSnapshotGate(
+    private val automaticRecovery: OversqliteAutomaticRecovery,
     private val db: SafeSQLiteConnection,
     private val syncStateStore: OversqliteSyncStateStore,
     private val outboxStateStore: OversqliteOutboxStateStore,
@@ -60,8 +72,8 @@ internal class OversqliteSnapshotGate(
 
     suspend fun validateFinal(
         pinned: SnapshotApplyGuard,
-        session: SnapshotSession,
     ) {
+        pinned.automaticPin?.let { automaticRecovery.validate(it) }
         val current = load(
             mode = pinned.mode,
             remoteReplace = pinned.remoteReplace,
@@ -79,12 +91,12 @@ internal class OversqliteSnapshotGate(
                 mode = pinned.mode.name,
                 reason = "outbox fingerprint or actual row count changed",
                 cause = PendingPushReplayException(
-                    saturatingLegacyCount(current.outbox.actualRowCount),
+                    current.outbox.actualRowCount,
                 ),
             )
         }
         if (current.lifecycle != pinned.lifecycle) {
-            val cause = if (pinned.mode == SnapshotRebuildOutboxMode.PRESERVE_SOURCE_RECOVERY) {
+            val cause = if (pinned.mode == SnapshotRebuildOutboxMode.SOURCE_RECOVERY) {
                 SourceRecoveryRequiredException(SourceRecoveryReason.SOURCE_SEQUENCE_CHANGED)
             } else {
                 RebuildRequiredException()
@@ -104,18 +116,6 @@ internal class OversqliteSnapshotGate(
                 cause = cause,
             )
         }
-        if (
-            pinned.mode == SnapshotRebuildOutboxMode.PRESERVE_COMMITTED_REMOTE &&
-            session.snapshotBundleSeq < current.outbox.remoteBundleSeq
-        ) {
-            throw SnapshotFinalApplyGateException(
-                mode = pinned.mode.name,
-                reason = "snapshot is older than the committed remote bundle",
-                cause = PendingPushReplayException(
-                    saturatingLegacyCount(current.outbox.actualRowCount),
-                ),
-            )
-        }
     }
 
     private suspend fun load(
@@ -123,9 +123,11 @@ internal class OversqliteSnapshotGate(
         remoteReplace: Boolean,
         remoteTargetUserId: String,
     ): SnapshotApplyGuard {
+        requireCleanSnapshotWork(db)
         val outbox = outboxStateStore.loadBundleState()
         return SnapshotApplyGuard(
             mode = mode,
+            automaticPin = currentCoroutineContext()[AutomaticRecoveryContext]?.pin,
             dirtyRowCount = syncStateStore.countDirtyRows(),
             outbox = SnapshotOutboxFingerprint(
                 state = outbox.state,
@@ -133,8 +135,6 @@ internal class OversqliteSnapshotGate(
                 sourceBundleId = outbox.sourceBundleId,
                 canonicalRequestHash = outbox.canonicalRequestHash,
                 rowCount = outbox.rowCount,
-                remoteBundleSeq = outbox.remoteBundleSeq,
-                remoteBundleHash = outbox.remoteBundleHash,
                 actualRowCount = outboxStateStore.countRows(),
             ),
             lifecycle = SnapshotLifecycleFingerprint(
@@ -151,13 +151,13 @@ internal class OversqliteSnapshotGate(
             dirtyRowCount = guard.dirtyRowCount,
             outboundRowCount = guard.outbox.actualRowCount,
         )
-        if (counts.hasDirtyRows) {
-            throw DirtyStateRejectedException(guard.dirtyRowCount)
-        }
         val attachment = guard.lifecycle.attachment
         val operation = guard.lifecycle.operation
         when (guard.mode) {
-            SnapshotRebuildOutboxMode.CLEAR_ALL -> {
+            SnapshotRebuildOutboxMode.CLEAN -> {
+                if (counts.hasDirtyRows) {
+                    throw DirtyStateRejectedException(guard.dirtyRowCount)
+                }
                 requireNoOutbox(guard)
                 if (guard.remoteReplace) {
                     if (
@@ -176,58 +176,17 @@ internal class OversqliteSnapshotGate(
                 }
             }
 
-            SnapshotRebuildOutboxMode.PRESERVE_COMMITTED_REMOTE -> {
-                val outbox = guard.outbox
-                if (
-                    outbox.state != outboxStateCommittedRemote ||
-                    outbox.sourceId.isBlank() ||
-                    outbox.sourceBundleId <= 0L ||
-                    outbox.canonicalRequestHash.isBlank() ||
-                    outbox.rowCount <= 0L ||
-                    outbox.remoteBundleSeq <= 0L ||
-                    outbox.remoteBundleHash.isBlank() ||
-                    outbox.actualRowCount != outbox.rowCount
-                ) {
-                    throw PendingPushReplayException(
-                        saturatingLegacyCount(outbox.actualRowCount),
-                    )
-                }
-                if (
-                    attachment.bindingState != attachmentBindingAttached ||
-                    !attachment.rebuildRequired ||
-                    operation.kind != operationKindNone
-                ) {
-                    throw RebuildRequiredException()
-                }
-            }
-
-            SnapshotRebuildOutboxMode.PRESERVE_SOURCE_RECOVERY -> {
+            SnapshotRebuildOutboxMode.SOURCE_RECOVERY -> {
+                // No pending-work check here: load() already applied the strict clean gate unless
+                // this is the explicit rebuild that carries pending intent. For that rebuild the
+                // pinned fingerprint keeps dirty rows and the outbox immutable while the snapshot
+                // is staged, and the final writer moves them onto the installed snapshot.
                 if (
                     attachment.bindingState != attachmentBindingAttached ||
                     !attachment.rebuildRequired ||
                     operation.kind != operationKindSourceRecovery
                 ) {
                     throw SourceRecoveryRequiredException(SourceRecoveryReason.SOURCE_SEQUENCE_CHANGED)
-                }
-                when (guard.outbox.state) {
-                    outboxStateNone -> requireNoOutbox(guard)
-                    outboxStatePrepared -> {
-                        val outbox = guard.outbox
-                        if (
-                            outbox.sourceId.isBlank() ||
-                            outbox.sourceBundleId <= 0L ||
-                            outbox.canonicalRequestHash.isBlank() ||
-                            outbox.rowCount <= 0L ||
-                            outbox.actualRowCount != outbox.rowCount ||
-                            outbox.remoteBundleSeq != 0L ||
-                            outbox.remoteBundleHash.isNotBlank()
-                        ) {
-                            throw PendingPushReplayException(
-                                saturatingLegacyCount(outbox.actualRowCount),
-                            )
-                        }
-                    }
-                    else -> throw SourceRecoveryRequiredException(SourceRecoveryReason.SOURCE_SEQUENCE_CHANGED)
                 }
             }
         }
@@ -236,8 +195,30 @@ internal class OversqliteSnapshotGate(
     private fun requireNoOutbox(guard: SnapshotApplyGuard) {
         if (guard.outbox.state != outboxStateNone || guard.outbox.actualRowCount != 0L) {
             throw PendingPushReplayException(
-                saturatingLegacyCount(guard.outbox.actualRowCount),
+                guard.outbox.actualRowCount,
             )
         }
     }
+}
+
+/**
+ * Snapshot admission covers the entire scope, including an ack with no outbox.
+ *
+ * The rotated source-recovery rebuild is the single exception: pending intent stays in place and is
+ * carried onto the installed snapshot, because nothing can settle it under the refused source.
+ */
+internal suspend fun requireCleanSnapshotWork(db: SafeSQLiteConnection) {
+    if (currentCoroutineContext()[SourceRecoveryIntentAdmission] != null && db.scalarLong(
+            "SELECT EXISTS(SELECT 1 FROM _sync_operation_state WHERE singleton_key=1 AND kind='$operationKindSourceRecovery')",
+        ) != 0L
+    ) return
+    val dirty = db.scalarLong("SELECT count(*) FROM _sync_dirty_rows")
+    if (dirty != 0L) throw DirtyStateRejectedException(dirty)
+    val pending = db.withPreparedStatement("""SELECT
+        (SELECT count(*) FROM _sync_outbox_rows),
+        (SELECT state FROM _sync_outbox_bundle WHERE singleton_key=1),
+        EXISTS(SELECT 1 FROM _sync_upload_journal)""") { st ->
+        check(st.step()); st.getLong(0) to (st.getText(1) != outboxStateNone || st.getLong(2) != 0L)
+    }
+    if (pending.first != 0L || pending.second) throw PendingPushReplayException(pending.first)
 }

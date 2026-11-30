@@ -40,10 +40,10 @@ class AndroidMockWebServerParityTest {
         server.start()
         val http = newMockWebServerHttpClient(server)
         val database = RealServerGeneratedDatabase(":memory:", VersionBasedDatabaseMigrations(), debug = true)
+        var opening: OversqliteOpening<RealServerGeneratedDatabase>? = null
         try {
-            enqueueCapabilities(server, *RealServerGeneratedDatabase.syncTables.map { it.tableName }.toTypedArray())
+            enqueueDiscovery(server, *RealServerGeneratedDatabase.syncTables.map { it.tableName }.toTypedArray())
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, *RealServerGeneratedDatabase.syncTables.map { it.tableName }.toTypedArray())
             server.enqueue(
                 jsonMockResponse(
                     """
@@ -55,22 +55,14 @@ class AndroidMockWebServerParityTest {
                               "bundle_seq": 1,
                               "source_id": "peer-a",
                               "source_bundle_id": 11,
-                              "rows": [
-                                {
-                                  "schema": "main",
-                                  "table": "users",
-                                  "key": {"id":"user-1"},
-                                  "op": "INSERT",
-                                  "row_version": 1,
-                                  "payload": {
-                                    "id":"user-1",
+                              "bundle_hash": "9ca27250b0f374b86697063fa929345062dba95c5c98aac09ba43fcdb8ae5f65",
+                              "rows": [[7, 0, [["i", ["11111111-1111-4111-8111-111111111111"], 1, {
+                                    "id":"11111111-1111-4111-8111-111111111111",
                                     "name":"Generated Ada",
                                     "email":"generated-ada@example.com",
                                     "created_at":"2026-03-22T00:00:00Z",
                                     "updated_at":"2026-03-22T00:00:00Z"
-                                  }
-                                }
-                              ]
+                                  }]]]]
                             }
                           ]
                         }
@@ -78,10 +70,18 @@ class AndroidMockWebServerParityTest {
                 )
             )
 
-            database.open()
+            opening = database.openForSync(
+                config = database.buildOversqliteConfig(
+                    generationId = 1L,
+                    databaseId = "platform-sync",
+                    serviceId = "platform-mock",
+                ),
+                httpClient = http,
+            )
+            opening.advance()
             database.enableTableChangeNotifications()
-            val client = database.newOversqliteClient(schema = "main", httpClient = http)
-            client.openAndAttach("user-1").getOrThrow()
+            val client = database.newOversqliteClient(generationId = 1L, databaseId = "platform-sync", serviceId = "platform-mock", httpClient = http)
+            client.attach("11111111-1111-4111-8111-111111111111").getOrThrow()
 
             val emissions = mutableListOf<List<UserSelectAllResult>>()
             val firstEmission = CompletableDeferred<Unit>()
@@ -105,7 +105,7 @@ class AndroidMockWebServerParityTest {
             assertEquals(
                 listOf(
                     UserSelectAllResult(
-                        id = "user-1",
+                        id = "11111111-1111-4111-8111-111111111111",
                         name = "Generated Ada",
                         email = "generated-ada@example.com",
                     )
@@ -113,9 +113,10 @@ class AndroidMockWebServerParityTest {
                 emissions.last(),
             )
 
-            val capabilitiesRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(capabilitiesRequest)
-            assertEquals("/sync/capabilities", capabilitiesRequest?.url?.encodedPath)
+            val discoveryRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertEquals("/sync/generations/1", discoveryRequest?.url?.encodedPath)
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-ID"))
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-Fingerprint"))
 
             val connectRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(connectRequest)
@@ -123,16 +124,12 @@ class AndroidMockWebServerParityTest {
 
             val pullRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(pullRequest)
-            assertEquals("/sync/capabilities", pullRequest?.url?.encodedPath)
-
-            val gatedPullRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(gatedPullRequest)
-            assertEquals("/sync/pull", gatedPullRequest?.url?.encodedPath)
-            assertEquals("0", gatedPullRequest?.url?.queryParameter("after_bundle_seq"))
+            assertEquals("/sync/pull", pullRequest?.url?.encodedPath)
+            assertEquals("0", pullRequest?.url?.queryParameter("after_bundle_seq"))
         } finally {
+            opening?.close() ?: database.close()
             http.close()
             server.close()
-            database.close()
         }
     }
 
@@ -145,90 +142,22 @@ class AndroidMockWebServerParityTest {
         val http = newMockWebServerHttpClient(server)
         try {
             db.execSQL("CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
-            val committedBundleHash = "29d27bd2015db825f6b2af4c08cf81883ad20d75584918caedd859d2270c9266"
+            // Current committed-effect row versions equal their authority bundle sequence.
+            val committedBundleHash = "323899966dbf0be8488d3bf3d8552ed830ee569eb33ea67c0e7f684cea60d1da"
             val canonicalRequestHash = sha256Hex(
-                """[{"base_row_version":"0","key":{"id":"user-1"},"op":"INSERT","payload":{"id":"user-1","name":"Ada Local"},"row_ordinal":"0","schema":"main","table":"users"}]"""
-                    .encodeToByteArray()
+                """{"generation_fingerprint":"8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625","generation_id":"1","rows":[{"base_row_version":"0","key":{"id":"user-1"},"op":"INSERT","payload":{"id":"user-1","name":"Ada Local"},"row_ordinal":"0","schema":"main","table":"users"}],"type":"oversync.generation-pinned-push-request.v1"}""".encodeToByteArray()
             )
-            val client = DefaultOversqliteClient(
-                db = db,
-                config = OversqliteConfig(
-                    schema = "main",
-                    syncTables = listOf(SyncTable("users", syncKeyColumnName = "id"))
-                ),
-                http = http,
+            val client = newCoordinatedClient(
+                db,
+                http,
+                syncTables = listOf(SyncTable("users", syncKeyColumnName = "id")),
             )
-            client.open().getOrThrow()
             val sourceId = client.sourceInfo().getOrThrow().currentSourceId
-            enqueueCapabilities(server, "users")
+            enqueueDiscovery(server, "users")
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, "users")
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "push_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-                          "status": "staging",
-                          "planned_row_count": 1,
-                          "next_expected_row_ordinal": 0,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "canonical_request_hash": "$canonicalRequestHash"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "push_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-                          "next_expected_row_ordinal": 1
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "bundle_seq": 1,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "row_count": 1,
-                          "bundle_hash": "$committedBundleHash",
-                          "canonical_request_hash": "$canonicalRequestHash"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "bundle_seq": 1,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "row_count": 1,
-                          "bundle_hash": "$committedBundleHash",
-                          "canonical_request_hash": "$canonicalRequestHash",
-                          "next_row_ordinal": 0,
-                          "has_more": false,
-                          "rows": [
-                            {
-                              "schema": "main",
-                              "table": "users",
-                              "key": {"id":"user-1"},
-                              "op": "INSERT",
-                              "row_version": 7,
-                              "payload": {"id":"user-1","name":"Ada Local"}
-                            }
-                          ]
-                        }
-                    """.trimIndent()
-                )
-            )
-            enqueueCapabilities(server, "users")
+            server.enqueue(committedResponse(sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625", canonicalRequestHash,
+                    "users", 1, committedBundleHash, """[[0,0,[["i",["user-1"],1,{"id":"user-1","name":"Ada Local"}]]]]"""))
+            server.enqueue(MockResponse.Builder().code(204).build())
             server.enqueue(
                 jsonMockResponse(
                     """
@@ -240,55 +169,24 @@ class AndroidMockWebServerParityTest {
                               "bundle_seq": 2,
                               "source_id": "peer-a",
                               "source_bundle_id": 11,
-                              "rows": [
-                                {
-                                  "schema": "main",
-                                  "table": "users",
-                                  "key": {"id":"user-2"},
-                                  "op": "INSERT",
-                                  "row_version": 1,
-                                  "payload": {"id":"user-2","name":"Grace Hopper"}
-                                }
-                              ]
+                              "bundle_hash": "bf4811a43c8c18bbb75fcd214a7cc432fad4cc92d2097c5f70c4178f52b13f8f",
+                              "rows": [[0, 0, [["i", ["user-2"], 2, {"id":"user-2","name":"Grace Hopper"}]]]]
                             }
                           ]
                         }
                     """.trimIndent()
                 )
             )
-            enqueueCapabilities(server, "users")
-            enqueueCapabilities(server, "users")
+            server.enqueue(snapshotResponse(sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625",
+                    "snapshot-hydrate", 9, 63, """["i",0,["user-3"],4,{"id":"user-3","name":"Katherine Johnson"}]""", recoveryFloor = 2))
             server.enqueue(
                 jsonMockResponse(
                     """
                         {
-                          "snapshot_id": "snapshot-hydrate",
-                          "snapshot_bundle_seq": 9,
-                          "row_count": 1,
-                          "byte_count": 32,
-                          "expires_at": "2026-03-22T00:00:00Z"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "snapshot_id": "snapshot-hydrate",
-                          "snapshot_bundle_seq": 9,
-                          "byte_count": 32,
                           "next_row_ordinal": 1,
                           "has_more": false,
-                          "rows": [
-                            {
-                              "schema": "main",
-                              "table": "users",
-                              "key": {"id":"user-3"},
-                              "row_version": 4,
-                              "payload": {"id":"user-3","name":"Katherine Johnson"}
-                            }
-                          ]
+                          "logical_byte_count": 63,
+                          "rows": [[0, 1, [["i", ["user-3"], 4, {"id":"user-3","name":"Katherine Johnson"}]]]]
                         }
                     """.trimIndent()
                 )
@@ -312,71 +210,39 @@ class AndroidMockWebServerParityTest {
             assertEquals("Katherine Johnson", scalarText(db, "SELECT name FROM users WHERE id = 'user-3'"))
             assertEquals(9L, client.syncStatus().getOrThrow().lastBundleSeqSeen)
 
-            val capabilitiesRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(capabilitiesRequest)
-            assertEquals("/sync/capabilities", capabilitiesRequest?.url?.encodedPath)
+            val discoveryRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertEquals("/sync/generations/1", discoveryRequest?.url?.encodedPath)
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-ID"))
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-Fingerprint"))
 
             val connectRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(connectRequest)
             assertEquals("/sync/connect", connectRequest?.url?.encodedPath)
 
-            val createPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(createPushRequest)
-            assertEquals("/sync/capabilities", createPushRequest?.url?.encodedPath)
-
-            val gatedCreatePushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(gatedCreatePushRequest)
-            assertEquals("/sync/push-sessions", gatedCreatePushRequest?.url?.encodedPath)
-            val createPushJson = testJson.parseToJsonElement(gatedCreatePushRequest!!.body!!.utf8()).jsonObject
+            val pushRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(pushRequest)
+            assertEquals("/sync/push", pushRequest?.url?.encodedPath)
+            val createPushJson = testJson.parseToJsonElement(pushRequest!!.body!!.utf8()).jsonObject
             assertEquals("1", createPushJson["source_bundle_id"]?.jsonPrimitive?.content)
-            assertEquals("1", createPushJson["planned_row_count"]?.jsonPrimitive?.content)
+            val compactRows = createPushJson.getValue("rows").jsonArray
+            assertEquals(1, compactRows.size)
+            val compactGroup = compactRows.single().jsonArray
+            assertEquals("0", compactGroup[0].jsonPrimitive.content)
+            assertEquals("user-1", compactGroup[2].jsonArray.single().jsonArray[1].jsonArray.single().jsonPrimitive.content)
 
-            val chunkPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(chunkPushRequest)
-            assertEquals(
-                "/sync/push-sessions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/chunks",
-                chunkPushRequest?.url?.encodedPath,
-            )
-            val chunkPushJson = testJson.parseToJsonElement(chunkPushRequest!!.body!!.utf8()).jsonObject
-            assertEquals("0", chunkPushJson["start_row_ordinal"]?.jsonPrimitive?.content)
-            assertEquals(1, chunkPushJson["rows"]?.jsonArray?.size)
-            assertEquals(
-                "users",
-                chunkPushJson["rows"]?.jsonArray?.first()?.jsonObject?.get("table")?.jsonPrimitive?.content
-            )
-
-            val commitPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(commitPushRequest)
-            assertEquals(
-                "/sync/push-sessions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/commit",
-                commitPushRequest?.url?.encodedPath,
-            )
-
-            val committedRowsRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(committedRowsRequest)
-            assertEquals("/sync/committed-bundles/1/rows", committedRowsRequest?.url?.encodedPath)
-            assertEquals("1000", committedRowsRequest?.url?.queryParameter("max_rows"))
+            val ackRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(ackRequest)
+            assertAcknowledgedOutcome(ackRequest!!, sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625", canonicalRequestHash)
 
             val pullRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(pullRequest)
-            assertEquals("/sync/capabilities", pullRequest?.url?.encodedPath)
-
-            val gatedPullRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(gatedPullRequest)
-            assertEquals("/sync/pull", gatedPullRequest?.url?.encodedPath)
-            assertEquals("1", gatedPullRequest?.url?.queryParameter("after_bundle_seq"))
-
-            val snapshotProtocolGateRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(snapshotProtocolGateRequest)
-            assertEquals("/sync/capabilities", snapshotProtocolGateRequest?.url?.encodedPath)
-
-            val snapshotLimitsRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(snapshotLimitsRequest)
-            assertEquals("/sync/capabilities", snapshotLimitsRequest?.url?.encodedPath)
+            assertEquals("/sync/pull", pullRequest?.url?.encodedPath)
+            assertEquals("1", pullRequest?.url?.queryParameter("after_bundle_seq"))
 
             val snapshotCreateRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(snapshotCreateRequest)
             assertEquals("/sync/snapshot-sessions", snapshotCreateRequest?.url?.encodedPath)
+            assertSnapshotRequest(snapshotCreateRequest!!, sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625", 2)
 
             val snapshotChunkRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(snapshotChunkRequest)
@@ -402,9 +268,14 @@ class AndroidMockWebServerParityTest {
         val http = newMockWebServerHttpClient(server)
         try {
             db.execSQL("CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
-            enqueueCapabilities(server, "users")
+            val client = newCoordinatedClient(
+                db,
+                http,
+                syncTables = listOf(SyncTable("users", syncKeyColumnName = "id")),
+            )
+            val sourceId = client.sourceInfo().getOrThrow().currentSourceId
+            enqueueDiscovery(server, "users")
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, "users")
             server.enqueue(
                 MockResponse.Builder()
                     .code(409)
@@ -412,52 +283,21 @@ class AndroidMockWebServerParityTest {
                     .body("""{"error":"history_pruned","message":"after_bundle_seq 0 is below retained floor 5"}""")
                     .build()
             )
-            enqueueCapabilities(server, "users")
+            server.enqueue(snapshotResponse(sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625",
+                    "snapshot-pruned", 9, 49, """["i",0,["user-1"],2,{"id":"user-1","name":"Ada"}]""", recoveryFloor = 0))
             server.enqueue(
                 jsonMockResponse(
                     """
                         {
-                          "snapshot_id": "snapshot-pruned",
-                          "snapshot_bundle_seq": 9,
-                          "row_count": 1,
-                          "byte_count": 32,
-                          "expires_at": "2026-03-22T00:00:00Z"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "snapshot_id": "snapshot-pruned",
-                          "snapshot_bundle_seq": 9,
-                          "byte_count": 32,
                           "next_row_ordinal": 1,
                           "has_more": false,
-                          "rows": [
-                            {
-                              "schema": "main",
-                              "table": "users",
-                              "key": {"id":"user-1"},
-                              "row_version": 2,
-                              "payload": {"id":"user-1","name":"Ada"}
-                            }
-                          ]
+                          "logical_byte_count": 49,
+                          "rows": [[0, 1, [["i", ["user-1"], 2, {"id":"user-1","name":"Ada"}]]]]
                         }
                     """.trimIndent()
                 )
             )
             server.enqueue(MockResponse.Builder().code(204).build())
-
-            val client = DefaultOversqliteClient(
-                db = db,
-                config = OversqliteConfig(
-                    schema = "main",
-                    syncTables = listOf(SyncTable("users", syncKeyColumnName = "id"))
-                ),
-                http = http,
-            )
 
             client.openAndAttach("user-1").getOrThrow()
             client.pullToStable().getOrThrow()
@@ -465,9 +305,10 @@ class AndroidMockWebServerParityTest {
             assertEquals("Ada", scalarText(db, "SELECT name FROM users WHERE id = 'user-1'"))
             assertEquals(9L, client.syncStatus().getOrThrow().lastBundleSeqSeen)
 
-            val capabilitiesRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(capabilitiesRequest)
-            assertEquals("/sync/capabilities", capabilitiesRequest?.url?.encodedPath)
+            val discoveryRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertEquals("/sync/generations/1", discoveryRequest?.url?.encodedPath)
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-ID"))
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-Fingerprint"))
 
             val connectRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(connectRequest)
@@ -475,20 +316,13 @@ class AndroidMockWebServerParityTest {
 
             val pullRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(pullRequest)
-            assertEquals("/sync/capabilities", pullRequest?.url?.encodedPath)
-
-            val gatedPullRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(gatedPullRequest)
-            assertEquals("/sync/pull", gatedPullRequest?.url?.encodedPath)
-            assertEquals("0", gatedPullRequest?.url?.queryParameter("after_bundle_seq"))
-
-            val snapshotLimitsRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(snapshotLimitsRequest)
-            assertEquals("/sync/capabilities", snapshotLimitsRequest?.url?.encodedPath)
+            assertEquals("/sync/pull", pullRequest?.url?.encodedPath)
+            assertEquals("0", pullRequest?.url?.queryParameter("after_bundle_seq"))
 
             val snapshotCreateRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(snapshotCreateRequest)
             assertEquals("/sync/snapshot-sessions", snapshotCreateRequest?.url?.encodedPath)
+            assertSnapshotRequest(snapshotCreateRequest!!, sourceId, "8cd94e6ebb91e4022dd8bb64f7d60048b8bf380d5af4982313d23d2d7999b625", 0)
 
             val snapshotChunkRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(snapshotChunkRequest)
@@ -533,11 +367,21 @@ class AndroidMockWebServerParityTest {
                 """.trimIndent()
             )
 
-            enqueueCapabilities(server, "files")
+            val pullClient = newCoordinatedClient(
+                pullDb,
+                pullHttp,
+                syncTables = listOf(SyncTable("files", syncKeyColumnName = "id")),
+            )
+            val hydrateClient = newCoordinatedClient(
+                hydrateDb,
+                hydrateHttp,
+                syncTables = listOf(SyncTable("files", syncKeyColumnName = "id")),
+            )
+            val sourceId = hydrateClient.sourceInfo().getOrThrow().currentSourceId
+            enqueueDiscovery(server, "files")
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, "files")
+            enqueueDiscovery(server, "files")
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, "files")
             server.enqueue(
                 jsonMockResponse(
                     """
@@ -549,85 +393,39 @@ class AndroidMockWebServerParityTest {
                               "bundle_seq": 1,
                               "source_id": "peer-a",
                               "source_bundle_id": 11,
-                              "rows": [
-                                {
-                                  "schema": "main",
-                                  "table": "files",
-                                  "key": {"id":"file-1"},
-                                  "op": "INSERT",
-                                  "row_version": 1,
-                                  "payload": {
+                              "bundle_hash": "ce3e9ca783254fcdaef5195149bddabc707e1d3cdf7eb8daa9e89a06894c3fc9",
+                              "rows": [[0, 0, [["i", ["file-1"], 1, {
                                     "id":"file-1",
                                     "name":"Blob File",
                                     "data":"AAECAwQFBgcICQoLDA0ODw=="
-                                  }
-                                }
-                              ]
+                                  }]]]]
                             }
                           ]
                         }
                     """.trimIndent()
                 )
             )
-            enqueueCapabilities(server, "files")
-            enqueueCapabilities(server, "files")
+            server.enqueue(snapshotResponse(sourceId, "9046cec4c1d716e38af72cd55222f0fd3a624bcc9875948e077ccffaba64d6f0",
+                    "snapshot-blob", 1, 89, """["i",0,["file-1"],1,{"id":"file-1","name":"Blob File","data":"AAECAwQFBgcICQoLDA0ODw=="}]""", recoveryFloor = 0))
             server.enqueue(
                 jsonMockResponse(
                     """
                         {
-                          "snapshot_id": "snapshot-blob",
-                          "snapshot_bundle_seq": 1,
-                          "row_count": 1,
-                          "byte_count": 64,
-                          "expires_at": "2026-03-22T00:00:00Z"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "snapshot_id": "snapshot-blob",
-                          "snapshot_bundle_seq": 1,
-                          "byte_count": 64,
                           "next_row_ordinal": 1,
                           "has_more": false,
-                          "rows": [
-                            {
-                              "schema": "main",
-                              "table": "files",
-                              "key": {"id":"file-1"},
-                              "row_version": 1,
-                              "payload": {
+                          "logical_byte_count": 89,
+                          "rows": [[0, 1, [["i", ["file-1"], 1, {
                                 "id":"file-1",
                                 "name":"Blob File",
                                 "data":"AAECAwQFBgcICQoLDA0ODw=="
-                              }
-                            }
-                          ]
+                              }]]]]
                         }
                     """.trimIndent()
                 )
             )
             server.enqueue(MockResponse.Builder().code(204).build())
 
-            val pullClient = DefaultOversqliteClient(
-                db = pullDb,
-                config = OversqliteConfig(
-                    schema = "main",
-                    syncTables = listOf(SyncTable("files", syncKeyColumnName = "id"))
-                ),
-                http = pullHttp,
-            )
-            val hydrateClient = DefaultOversqliteClient(
-                db = hydrateDb,
-                config = OversqliteConfig(
-                    schema = "main",
-                    syncTables = listOf(SyncTable("files", syncKeyColumnName = "id"))
-                ),
-                http = hydrateHttp,
-            )
+
 
             pullClient.openAndAttach("user-1").getOrThrow()
             hydrateClient.openAndAttach("user-1").getOrThrow()
@@ -639,6 +437,16 @@ class AndroidMockWebServerParityTest {
             assertEquals("000102030405060708090A0B0C0D0E0F", scalarText(pullDb, "SELECT hex(data) FROM files WHERE id = 'file-1'"))
             assertEquals(16L, scalarLong(hydrateDb, "SELECT length(data) FROM files WHERE id = 'file-1'"))
             assertEquals("000102030405060708090A0B0C0D0E0F", scalarText(hydrateDb, "SELECT hex(data) FROM files WHERE id = 'file-1'"))
+            for (path in listOf("/sync/generations/1", "/sync/connect", "/sync/generations/1", "/sync/connect", "/sync/pull")) {
+                assertEquals(path, server.takeRequest(5, TimeUnit.SECONDS)?.url?.encodedPath)
+            }
+            val create = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(create)
+            assertSnapshotRequest(create!!, sourceId, "9046cec4c1d716e38af72cd55222f0fd3a624bcc9875948e077ccffaba64d6f0", 0)
+            assertEquals("/sync/snapshot-sessions/snapshot-blob", server.takeRequest(5, TimeUnit.SECONDS)?.url?.encodedPath)
+            val retire = server.takeRequest(5, TimeUnit.SECONDS)
+            assertEquals("DELETE", retire?.method)
+            assertEquals("/sync/snapshot-sessions/snapshot-blob", retire?.url?.encodedPath)
         } finally {
             pullHttp.close()
             hydrateHttp.close()
@@ -667,92 +475,20 @@ class AndroidMockWebServerParityTest {
 
             val bundleHash = "ce3e9ca783254fcdaef5195149bddabc707e1d3cdf7eb8daa9e89a06894c3fc9"
             val canonicalRequestHash = sha256Hex(
-                """[{"base_row_version":"0","key":{"id":"file-1"},"op":"INSERT","payload":{"data":"AAECAwQFBgcICQoLDA0ODw==","id":"file-1","name":"Blob File"},"row_ordinal":"0","schema":"main","table":"files"}]"""
-                    .encodeToByteArray()
+                """{"generation_fingerprint":"9046cec4c1d716e38af72cd55222f0fd3a624bcc9875948e077ccffaba64d6f0","generation_id":"1","rows":[{"base_row_version":"0","key":{"id":"file-1"},"op":"INSERT","payload":{"data":"AAECAwQFBgcICQoLDA0ODw==","id":"file-1","name":"Blob File"},"row_ordinal":"0","schema":"main","table":"files"}],"type":"oversync.generation-pinned-push-request.v1"}""".encodeToByteArray()
             )
-            val client = DefaultOversqliteClient(
-                db = db,
-                config = OversqliteConfig(
-                    schema = "main",
-                    syncTables = listOf(SyncTable("files", syncKeyColumnName = "id"))
-                ),
-                http = http,
+            val client = newCoordinatedClient(
+                db,
+                http,
+                syncTables = listOf(SyncTable("files", syncKeyColumnName = "id")),
             )
-            client.open().getOrThrow()
             val sourceId = client.sourceInfo().getOrThrow().currentSourceId
 
-            enqueueCapabilities(server, "files")
+            enqueueDiscovery(server, "files")
             enqueueInitializeEmptyConnect(server)
-            enqueueCapabilities(server, "files")
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "push_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-                          "status": "staging",
-                          "planned_row_count": 1,
-                          "next_expected_row_ordinal": 0,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "canonical_request_hash": "$canonicalRequestHash"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "push_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-                          "next_expected_row_ordinal": 1
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "bundle_seq": 1,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "row_count": 1,
-                          "bundle_hash": "$bundleHash",
-                          "canonical_request_hash": "$canonicalRequestHash"
-                        }
-                    """.trimIndent()
-                )
-            )
-            server.enqueue(
-                jsonMockResponse(
-                    """
-                        {
-                          "bundle_seq": 1,
-                          "source_id": "$sourceId",
-                          "source_bundle_id": 1,
-                          "row_count": 1,
-                          "bundle_hash": "$bundleHash",
-                          "canonical_request_hash": "$canonicalRequestHash",
-                          "next_row_ordinal": 0,
-                          "has_more": false,
-                          "rows": [
-                            {
-                              "schema": "main",
-                              "table": "files",
-                              "key": {"id":"file-1"},
-                              "op": "INSERT",
-                              "row_version": 1,
-                              "payload": {
-                                "id":"file-1",
-                                "name":"Blob File",
-                                "data":"AAECAwQFBgcICQoLDA0ODw=="
-                              }
-                            }
-                          ]
-                        }
-                    """.trimIndent()
-                )
-            )
+            server.enqueue(committedResponse(sourceId, "9046cec4c1d716e38af72cd55222f0fd3a624bcc9875948e077ccffaba64d6f0", canonicalRequestHash,
+                    "files", 1, bundleHash, """[[0,0,[["i",["file-1"],1,{"id":"file-1","name":"Blob File","data":"AAECAwQFBgcICQoLDA0ODw=="}]]]]"""))
+            server.enqueue(MockResponse.Builder().code(204).build())
 
             client.attach("user-1").getOrThrow()
             db.execSQL(
@@ -763,44 +499,25 @@ class AndroidMockWebServerParityTest {
             )
             client.pushPending().getOrThrow()
 
-            val capabilitiesRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(capabilitiesRequest)
-            assertEquals("/sync/capabilities", capabilitiesRequest?.url?.encodedPath)
+            val discoveryRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertEquals("/sync/generations/1", discoveryRequest?.url?.encodedPath)
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-ID"))
+            assertEquals(null, discoveryRequest?.headers?.get("Oversync-Schema-Generation-Fingerprint"))
 
             val connectRequest = server.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(connectRequest)
             assertEquals("/sync/connect", connectRequest?.url?.encodedPath)
 
-            val createPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(createPushRequest)
-            assertEquals("/sync/capabilities", createPushRequest?.url?.encodedPath)
-
-            val gatedCreatePushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(gatedCreatePushRequest)
-            assertEquals("/sync/push-sessions", gatedCreatePushRequest?.url?.encodedPath)
-            val createPushJson = testJson.parseToJsonElement(gatedCreatePushRequest!!.body!!.utf8()).jsonObject
+            val pushRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(pushRequest)
+            assertEquals("/sync/push", pushRequest?.url?.encodedPath)
+            val createPushJson = testJson.parseToJsonElement(pushRequest!!.body!!.utf8()).jsonObject
             assertEquals(canonicalRequestHash, createPushJson["canonical_request_hash"]!!.jsonPrimitive.content)
-
-            val chunkPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(chunkPushRequest)
-            assertEquals(
-                "/sync/push-sessions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/chunks",
-                chunkPushRequest?.url?.encodedPath,
-            )
-            val chunkPushJson = testJson.parseToJsonElement(chunkPushRequest!!.body!!.utf8()).jsonObject
-            val payloadJson = chunkPushJson["rows"]!!.jsonArray.first().jsonObject["payload"]!!.jsonObject
+            val ackRequest = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(ackRequest)
+            assertAcknowledgedOutcome(ackRequest!!, sourceId, "9046cec4c1d716e38af72cd55222f0fd3a624bcc9875948e077ccffaba64d6f0", canonicalRequestHash)
+            val payloadJson = createPushJson.getValue("rows").jsonArray[0].jsonArray[2].jsonArray[0].jsonArray[3].jsonObject
             assertEquals("AAECAwQFBgcICQoLDA0ODw==", payloadJson["data"]!!.jsonPrimitive.content)
-
-            val commitPushRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(commitPushRequest)
-            assertEquals(
-                "/sync/push-sessions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/commit",
-                commitPushRequest?.url?.encodedPath,
-            )
-
-            val committedRowsRequest = server.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(committedRowsRequest)
-            assertEquals("/sync/committed-bundles/1/rows", committedRowsRequest?.url?.encodedPath)
 
             assertEquals(16L, scalarLong(db, "SELECT length(data) FROM files WHERE id = 'file-1'"))
             assertEquals("000102030405060708090A0B0C0D0E0F", scalarText(db, "SELECT hex(data) FROM files WHERE id = 'file-1'"))
@@ -810,6 +527,135 @@ class AndroidMockWebServerParityTest {
             db.close()
         }
     }
+
+    // This HTTP fixture implements the specification framing independently from
+    // the SDK recovery encoder/decoder; literals still define payloads/versions.
+    private fun fixtureCanonical(value: kotlinx.serialization.json.JsonElement): String = when (value) {
+        is kotlinx.serialization.json.JsonObject -> value.entries.sortedBy { it.key }.joinToString(",", "{", "}") {
+            JsonPrimitive(it.key).toString() + ":" + fixtureCanonical(it.value)
+        }
+        is kotlinx.serialization.json.JsonArray -> value.joinToString(",", "[", "]", transform = ::fixtureCanonical)
+        else -> value.toString()
+    }
+
+    private fun fixtureSha(bytes: ByteArray): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun assertSnapshotRequest(
+        request: mockwebserver3.RecordedRequest, source: String,
+        fingerprint: String, floor: Long,
+    ) {
+        assertEquals("POST", request.method)
+        assertEquals("/sync/snapshot-sessions", request.url.encodedPath)
+        assertEquals("v1", request.headers["Oversync-Protocol-Version"])
+        assertEquals(source, request.headers["Oversync-Source-ID"])
+        assertEquals("1", request.headers["Oversync-Schema-Generation-ID"])
+        assertEquals(fingerprint, request.headers["Oversync-Schema-Generation-Fingerprint"])
+        val expected = buildJsonObject { put("recovery", buildJsonObject { put("minimum_bundle_seq", JsonPrimitive(floor)) }) }
+        assertEquals("snapshot seal must echo this exact original source and installed observation floor",
+            expected, testJson.parseToJsonElement(request.body!!.utf8()).jsonObject)
+    }
+
+    private val committedOutcomeHashes = mutableMapOf<String, String>()
+
+    private fun assertAcknowledgedOutcome(
+        request: mockwebserver3.RecordedRequest, source: String,
+        fingerprint: String, requestHash: String,
+    ) {
+        assertEquals("POST", request.method)
+        assertEquals("/sync/push-outcomes/ack", request.url.encodedPath)
+        assertEquals("v1", request.headers["Oversync-Protocol-Version"])
+        assertEquals(source, request.headers["Oversync-Source-ID"])
+        assertEquals("1", request.headers["Oversync-Schema-Generation-ID"])
+        assertEquals(fingerprint, request.headers["Oversync-Schema-Generation-Fingerprint"])
+        val expected = buildJsonObject {
+            put("source_bundle_id", JsonPrimitive(1))
+            put("canonical_request_hash", JsonPrimitive(requestHash))
+            put("outcome_hash", JsonPrimitive(committedOutcomeHashes.getValue(source)))
+        }
+        assertEquals("ack must bind the exact independently framed committed certificate",
+            expected, testJson.parseToJsonElement(request.body!!.utf8()).jsonObject)
+    }
+
+    private fun committedResponse(
+        source: String, fingerprint: String, requestHash: String,
+        table: String, bundleSeq: Long, bundleHash: String, rows: String,
+    ): MockResponse {
+        val compact = testJson.parseToJsonElement(rows).jsonArray
+        val logical = kotlinx.serialization.json.buildJsonArray {
+            for (group in compact) for (row in group.jsonArray[2].jsonArray) {
+                val fields = row.jsonArray
+                assertEquals(bundleSeq.toString(), fields[2].jsonPrimitive.content)
+                add(kotlinx.serialization.json.buildJsonArray {
+                    add(JsonPrimitive("main"));add(JsonPrimitive(table))
+                    add(buildJsonObject { put("id", fields[1].jsonArray.single()) })
+                    add(JsonPrimitive("I"));add(JsonPrimitive(bundleSeq.toString()));add(fields[3])
+                })
+            }
+        }
+        val effect = buildJsonObject {
+            put("bundle_seq", JsonPrimitive(bundleSeq));put("bundle_hash", JsonPrimitive(bundleHash))
+            put("row_count", JsonPrimitive(logical.size));put("rows", compact)
+        }
+        val projection = kotlinx.serialization.json.buildJsonArray {
+            add(JsonPrimitive("oversqlite.push-outcome.v1"));add(JsonPrimitive(source));add(JsonPrimitive("1"))
+            add(JsonPrimitive(fingerprint));add(JsonPrimitive("1"));add(JsonPrimitive(requestHash))
+            add(kotlinx.serialization.json.JsonNull);add(JsonPrimitive("committed"))
+            add(kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive(bundleSeq.toString()));add(JsonPrimitive(bundleHash))
+                add(JsonPrimitive(logical.size.toString()));add(logical)
+            })
+            add(kotlinx.serialization.json.JsonNull)
+        }
+        val outcomeHash = fixtureSha(fixtureCanonical(projection).encodeToByteArray())
+        committedOutcomeHashes[source] = outcomeHash
+        return jsonMockResponse(buildJsonObject {
+            put("source_id", JsonPrimitive(source));put("schema_generation_id", JsonPrimitive("1"))
+            put("schema_generation_fingerprint", JsonPrimitive(fingerprint));put("source_bundle_id", JsonPrimitive(1))
+            put("canonical_request_hash", JsonPrimitive(requestHash));put("initialization_id", kotlinx.serialization.json.JsonNull)
+            put("status", JsonPrimitive("committed"));put("committed", effect)
+            put("outcome_hash", JsonPrimitive(outcomeHash))
+        }.toString())
+    }
+
+    private fun snapshotResponse(
+        source: String, fingerprint: String, id: String, boundary: Long,
+        logicalBytes: Long, row: String, recoveryFloor: Long? = null,
+    ): MockResponse {
+        val wire = testJson.parseToJsonElement(row).jsonArray
+        assertEquals(logicalBytes, fixtureCanonical(wire).encodeToByteArray().size.toLong())
+        val recovery = recoveryFloor?.let { buildJsonObject { put("minimum_bundle_seq", JsonPrimitive(it)) } }
+        val projectedRecovery = recoveryFloor?.let { buildJsonObject { put("minimum_bundle_seq", JsonPrimitive(it.toString())) } }
+        val frames = listOf(
+            kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive("oversqlite.snapshot.v1"));add(JsonPrimitive(source));add(JsonPrimitive("1"))
+                add(JsonPrimitive(fingerprint));add(JsonPrimitive(id));add(JsonPrimitive(boundary.toString()))
+                add(projectedRecovery ?: kotlinx.serialization.json.JsonNull)
+            },
+            kotlinx.serialization.json.buildJsonArray {
+                add(wire[0]);add(JsonPrimitive(wire[1].jsonPrimitive.content));add(wire[2])
+                add(JsonPrimitive(wire[3].jsonPrimitive.content));add(wire[4])
+            },
+            kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive("end"));add(JsonPrimitive("1"));add(JsonPrimitive(logicalBytes.toString()))
+            },
+        )
+        val framed = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(framed).use { stream ->
+            for (frame in frames) {
+                val bytes = fixtureCanonical(frame).encodeToByteArray()
+                stream.writeLong(bytes.size.toLong());stream.write(bytes)
+            }
+        }
+        return jsonMockResponse(buildJsonObject {
+            put("snapshot_id", JsonPrimitive(id));put("snapshot_bundle_seq", JsonPrimitive(boundary))
+            put("row_count", JsonPrimitive(1));put("logical_byte_count", JsonPrimitive(logicalBytes))
+            put("expires_at", JsonPrimitive("2099-01-01T00:00:00Z"))
+            put("snapshot_hash", JsonPrimitive(fixtureSha(framed.toByteArray())))
+            if (recovery != null) put("recovery", recovery)
+        }.toString())
+    }
+
 
     private fun newMockWebServerHttpClient(server: MockWebServer): HttpClient {
         return HttpClient(OkHttp) {
@@ -830,22 +676,8 @@ class AndroidMockWebServerParityTest {
             .build()
     }
 
-    private fun enqueueCapabilities(server: MockWebServer, vararg tables: String) {
-        require(tables.isNotEmpty()) { "capabilities must advertise the client's complete sync table set" }
-        server.enqueue(
-            jsonMockResponse(
-                testJson.encodeToString(
-                    CapabilitiesResponse.serializer(),
-                    CapabilitiesResponse(
-                        protocolVersion = "v1",
-                        schemaVersion = 1,
-                        registeredTableSpecs = testRegisteredTableSpecs(*tables),
-                        features = mapOf("connect_lifecycle" to true),
-                        bundleLimits = testBundleCapabilitiesLimits(),
-                    ),
-                ),
-            )
-        )
+    private fun enqueueDiscovery(server: MockWebServer, vararg tables: String) {
+        server.enqueue(jsonMockResponse(testGenerationResponse(testRegisteredTableSpecs(*tables)).toString()))
     }
 
     private fun enqueueInitializeEmptyConnect(server: MockWebServer) {
@@ -860,15 +692,15 @@ class AndroidMockWebServerParityTest {
         )
     }
 
-    private suspend fun scalarLong(db: SafeSQLiteConnection, sql: String): Long {
-        return db.prepare(sql).use { st ->
+    private suspend fun scalarLong(db: PlatformTestDatabase, sql: String): Long {
+        return db.connection().prepare(sql).use { st ->
             check(st.step())
             st.getLong(0)
         }
     }
 
-    private suspend fun scalarText(db: SafeSQLiteConnection, sql: String): String {
-        return db.prepare(sql).use { st ->
+    private suspend fun scalarText(db: PlatformTestDatabase, sql: String): String {
+        return db.connection().prepare(sql).use { st ->
             check(st.step())
             st.getText(0)
         }

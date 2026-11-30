@@ -1,0 +1,10 @@
+// Apply to all four publishing projects, including the compiler and plugin composite builds.
+allprojects {
+    plugins.withId("maven-publish") {
+        def staging = providers.environmentVariable("SQLITENOW_MAVEN_STAGING").get()
+        publishing.repositories.maven {
+            name = "ReleaseStaging"
+            url = new File(staging).toURI()
+        }
+    }
+}

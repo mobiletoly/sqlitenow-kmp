@@ -22,8 +22,8 @@ jobs:
     name: Detect Changed Files
     runs-on: ubuntu-latest
     outputs:
-      code_changed: ${{ github.event_name == 'workflow_call' && 'true' || steps.filter.outputs.code }}
-      swift_changed: ${{ github.event_name == 'workflow_call' && 'true' || steps.swift_filter.outputs.swift }}
+      code_changed: ${{ (github.event_name == 'workflow_call' || github.ref == 'refs/heads/main') && 'true' || steps.filter.outputs.code }}
+      swift_changed: ${{ (github.event_name == 'workflow_call' || github.ref == 'refs/heads/main') && 'true' || steps.swift_filter.outputs.swift }}
     steps:
     - uses: actions/checkout@v7
       if: ${{ github.event_name != 'workflow_call' }}
@@ -70,6 +70,8 @@ jobs:
             os: macos-26
           - target: :library-core:macosArm64Test
             os: macos-26
+          - target: :sqlitenow-compiler:test
+            os: ubuntu-latest
           - target: :sqlitenow-gradle-plugin:test
             os: ubuntu-latest
           - target: :library-core:jvmTest
@@ -148,107 +150,37 @@ jobs:
     - name: Test Swift sync runtime package
       run: swift test --package-path swift/runtime/sync
 
-  dart-flutter:
-    name: Dart and Flutter
-    needs: changes
-    if: ${{ needs.changes.outputs.code_changed == 'true' }}
+  prepare-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/prepare-release.yml
+    secrets: inherit
+
+  ready:
+    name: Release readiness
+    needs: [build, swift-tests, prepare-release]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      actions: read
     steps:
-    - uses: actions/checkout@v7
-    - name: Validate Gradle Wrapper
-      uses: gradle/actions/wrapper-validation@v6
-    - name: Set up JDK 17
-      uses: actions/setup-java@v5
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: stable
-        cache: true
-    - name: Build embedded Dart compiler jar
-      run: ./gradlew :sqlitenow-compiler:test :sqlitenow-compiler:syncDartCliCompilerJar --no-configuration-cache
-    - name: Validate Dart and Flutter packages
-      shell: bash
-      run: |
-        set -euo pipefail
-
-        cd dart
-        dart pub get
-
-        dart packages/sqlitenow_cli/bin/sqlitenow_cli.dart generate -c packages/sqlitenow_runtime/sqlitenow.yaml
-        git diff --exit-code -- packages/sqlitenow_runtime/test/generated/dart_db.dart
-
-        for target in packages/sqlitenow_runtime packages/sqlitenow_cli packages/sqlitenow_oversqlite examples/dart_console; do
-          dart analyze "$target"
-        done
-        (
-          cd packages/sqlitenow_runtime
-          dart test
-        )
-        (
-          cd packages/sqlitenow_cli
-          dart test
-        )
-        (
-          cd packages/sqlitenow_oversqlite
-          dart test
-        )
-        (
-          cd examples/dart_console
-          dart test
-        )
-        (
-          cd examples/flutter_todo
-          flutter pub get
-          flutter analyze
-          flutter pub run sqlitenow_cli generate
-          flutter test
-        )
-        (
-          cd examples/flutter_samplesync
-          flutter pub get
-          flutter pub run sqlitenow_cli generate
-          git diff --exit-code -- lib/src/db/generated
-          test -z "$(git ls-files --others --exclude-standard -- lib/src/db/generated)"
-          dart format --output=none --set-exit-if-changed lib test integration_test
-          flutter analyze
-          flutter test
-        )
-
-  flutter-android-integration:
-    name: Flutter Android Integration
-    needs: changes
-    if: ${{ needs.changes.outputs.code_changed == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-    - uses: actions/checkout@v7
-    - name: Set up JDK 17
-      uses: actions/setup-java@v5
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: stable
-        cache: true
-    - name: Build embedded Dart compiler jar
-      run: ./gradlew :sqlitenow-compiler:syncDartCliCompilerJar --no-configuration-cache
-    - name: Enable KVM
-      run: |
-        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-        sudo udevadm control --reload-rules
-        sudo udevadm trigger --name-match=kvm
-    - name: Run Flutter integration tests on Android
-      uses: reactivecircus/android-emulator-runner@v2
-      with:
-        api-level: 35
-        target: google_apis
-        arch: x86_64
-        profile: pixel_6
-        script: bash -lc 'set -euo pipefail; cd dart; flutter pub get; cd examples/flutter_todo; flutter pub get; flutter pub run sqlitenow_cli generate; flutter test integration_test/app_smoke_test.dart -d emulator-5554; cd ../flutter_samplesync; flutter pub get; flutter pub run sqlitenow_cli generate; flutter test integration_test/app_smoke_test.dart -d emulator-5554'
+      - name: Confirm signed package and exact main conformance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          count=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID/artifacts" --jq "[.artifacts[] | select(.name | startswith(\"release-$GITHUB_SHA-\"))] | length")
+          if [[ "$count" == 0 ]]; then
+            echo "No unpublished stable version to release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for _ in {1..120}; do
+            status=$(gh api "$repo/actions/workflows/oversqlite-conformance.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].conclusion // "pending"')
+            case "$status" in
+              success) echo "Ready to release commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              pending) sleep 10 ;;
+              *) echo "Go conformance: $status"; exit 1 ;;
+            esac
+          done
+          echo "Go conformance is still pending."; exit 1

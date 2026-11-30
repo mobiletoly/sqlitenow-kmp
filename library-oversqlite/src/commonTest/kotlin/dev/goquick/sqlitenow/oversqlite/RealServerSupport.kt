@@ -6,7 +6,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
-import io.ktor.client.plugins.observer.ResponseObserver
+import io.ktor.client.statement.HttpReceivePipeline
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -17,6 +17,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
@@ -33,6 +36,10 @@ internal data class RealServerConfig(
 )
 
 internal open class RealServerSupport : CrossTargetSyncTestSupport() {
+    // Network I/O and its deadlines must use wall time, not runTest's virtual clock.
+    protected fun runRealServerTest(testBody: suspend CoroutineScope.() -> Unit) =
+        runOwnedWebDatabaseTest { withContext(Dispatchers.Default, testBody) }
+
     private val realServerJson = Json { ignoreUnknownKeys = true }
     private val expectedRealServerAppName = "nethttp-server-example"
     protected val businessRichSyncTables = listOf(
@@ -49,7 +56,9 @@ internal open class RealServerSupport : CrossTargetSyncTestSupport() {
 		),
     )
 
-    protected suspend fun requireRealServerConfig(): RealServerConfig? {
+    protected suspend fun requireRealServerConfig(
+        profileUrlEnvironment: String = "OVERSQLITE_REAL_SERVER_SMOKE_BASE_URL",
+    ): RealServerConfig? {
         initializePlatformTestContext()
         if (!realServerFlagEnabled("OVERSQLITE_REALSERVER_TESTS")) {
             println(
@@ -57,20 +66,18 @@ internal open class RealServerSupport : CrossTargetSyncTestSupport() {
             )
             return null
         }
-        val baseUrl = realServerEnv("OVERSQLITE_REAL_SERVER_SMOKE_BASE_URL")
-            ?.trim()
-            .takeUnless { it.isNullOrEmpty() }
-            ?: "http://localhost:8080"
-        val availability = serverHealthAvailable(baseUrl)
-        if (!availability) {
-            println("Skipping realserver tests; server unavailable at $baseUrl")
-            return null
-        }
+        // Focused historical launchers supply the explicit generic URL; the
+        // complete live aggregate supplies separate rich/category/hard-two URLs.
+        val baseUrl = realServerEnv(profileUrlEnvironment)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: realServerEnv("OVERSQLITE_REAL_SERVER_SMOKE_BASE_URL")?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: error("Enabled realserver tests require an explicit owned $profileUrlEnvironment")
+        check(serverHealthAvailable(baseUrl)) { "Enabled realserver authority is unavailable for $profileUrlEnvironment" }
         val status = fetchRealServerStatus(baseUrl)
         check(status.appName == expectedRealServerAppName) {
             "Realserver tests require app_name='$expectedRealServerAppName' at $baseUrl, " +
                 "but server reported '${status.appName}'. Start examples/nethttp_server instead."
         }
+        println("REALSERVER_AUTHORITY_READY $profileUrlEnvironment")
         return RealServerConfig(
             baseUrl = baseUrl,
             heavyMode = realServerFlagEnabled("OVERSQLITE_REALSERVER_HEAVY"),
@@ -93,8 +100,8 @@ internal open class RealServerSupport : CrossTargetSyncTestSupport() {
                     proceed()
                 }
             }
-            install(ResponseObserver) {
-                onResponse { response ->
+            install("RealServerAwaitedResponseObserver") {
+                receivePipeline.intercept(HttpReceivePipeline.Before) { response ->
                     afterResponse(response.call.request.url.encodedPath)
                 }
             }
@@ -377,19 +384,21 @@ internal open class RealServerSupport : CrossTargetSyncTestSupport() {
         db: SafeSQLiteConnection,
         http: HttpClient,
         syncTables: List<SyncTable> = businessRichSyncTables,
-        uploadLimit: Int = 8,
-        downloadLimit: Int = 8,
-        snapshotChunkRows: Int = 1000,
+        maxPushRows: Int = 8,
+        maxPullBundles: Int = 8,
+        maxSnapshotChunkRows: Int = 1000,
         transientRetryPolicy: OversqliteTransientRetryPolicy = OversqliteTransientRetryPolicy(),
     ): DefaultOversqliteClient {
-        return DefaultOversqliteClient(
+        return DefaultOversqliteClient.forTesting(
             db = db,
             config = OversqliteConfig(
-                schema = "business",
+                generationId = 1, databaseId = "fixture", serviceId = "business",
                 syncTables = syncTables,
-                uploadLimit = uploadLimit,
-                downloadLimit = downloadLimit,
-                snapshotChunkRows = snapshotChunkRows,
+                transferTargets = OversqliteTransferTargets(
+                    maxPushRows = maxPushRows,
+                    maxPullBundles = maxPullBundles,
+                    maxSnapshotChunkRows = maxSnapshotChunkRows,
+                ),
                 transientRetryPolicy = transientRetryPolicy,
             ),
             http = http,

@@ -1,0 +1,116 @@
+name: Prepare release packages
+on: workflow_call
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select unpublished release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^sqlitenow.version=//p' gradle.properties)
+          [[ "$v" != *SNAPSHOT* ]] || exit 0
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          if remote=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$v" 2>&1); then
+            [[ $(jq -r .draft <<< "$remote") == true ]] || exit 0
+          elif [[ "$remote" != *'HTTP 404'* ]]; then
+            echo "$remote" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.version.outputs.version != ''
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        if: steps.version.outputs.version != ''
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        if: steps.version.outputs.version != ''
+      - name: Prepare verified packages
+        if: steps.version.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/prepare_release.sh
+      - name: Sign and independently verify Central bundle
+        if: steps.version.outputs.version != ''
+        env:
+          SIGNING_KEY: ${{ secrets.GPG_KEY_CONTENTS }}
+          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
+          SQLITENOW_SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: python3 -m tools.publish_release sign
+      - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.version != ''
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-packet/
+          compression-level: 0
+          if-no-files-found: error
+
+  compatibility:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 4s --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: sqlitenow
+          fetch-depth: 0
+      - name: Select affected compatibility checks
+        id: select
+        working-directory: sqlitenow
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          inputs=(library-core library-oversqlite oversqlite-contracts platform-oversqlite-test gradle sqlitenow-compiler sqlitenow-gradle-plugin gradlew build.gradle.kts settings.gradle.kts tools/qualification/mixed_generation.py tools/qualification/mixed-generation-manifest.json tools/qualification/schema_evolution_authority.py)
+          identity=$(git ls-tree -rz HEAD -- "${inputs[@]}" | sha256sum | cut -d' ' -f1)
+          if [[ "$identity" == 4ca3d71fd8e8aca99a75b97c8ee574d46ead25f3b5e54865ed2ab27a69a66e3a ]]; then
+            echo "Reused 24 PG17.11 cases and three returning-device journeys at the reviewed 0.21.0 input identity."
+          elif ! git diff --quiet "$BEFORE" HEAD -- "${inputs[@]}" gradle.properties; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.select.outputs.run == 'true'
+        with:
+          repository: mobiletoly/go-oversync
+          ref: 3e6004a9b99ac0db82b04c32504cb3407c598bf7
+          path: go-oversync
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        if: steps.select.outputs.run == 'true'
+        with:
+          go-version: '1.25.12'
+          cache-dependency-path: go-oversync/go.sum
+      - uses: actions/setup-java@v5
+        if: steps.select.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        if: steps.select.outputs.run == 'true'
+      - name: Test mixed generations and returning devices
+        if: steps.select.outputs.run == 'true'
+        working-directory: sqlitenow
+        env:
+          SCHEMA_EVOLUTION_POSTGRES_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/mixed_generation.py --selector all --artifact-dir "$RUNNER_TEMP/mixed"
+          for selector in additive-upgrade retired-generation action-required-recovery; do
+            python3 tools/qualification/schema_evolution_authority.py --selector "$selector" --artifact-dir "$RUNNER_TEMP/$selector"
+          done

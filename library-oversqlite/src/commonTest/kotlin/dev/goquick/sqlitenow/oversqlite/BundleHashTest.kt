@@ -7,6 +7,33 @@ import kotlin.test.assertNotEquals
 
 class BundleHashTest {
     @Test
+    fun incrementalSha256MatchesWholeBufferAtBlockBoundaries() {
+        listOf(0, 1, 55, 56, 63, 64, 65, 1_000_000).forEach { size ->
+            val bytes = ByteArray(size) { (it % 251).toByte() }
+            val digest = Sha256Accumulator()
+            var offset = 0
+            while (offset < size) {
+                val end = minOf(offset + 37, size)
+                digest.append(bytes.copyOfRange(offset, end))
+                offset = end
+            }
+            assertEquals(sha256Hex(bytes), digest.finishHex(), "size=$size")
+        }
+    }
+
+    @Test
+    fun incrementalCommittedBundleHashMatchesCanonicalWholeDocument() {
+        val rows = (1..71).map { index ->
+            BundleRow(
+                schema = "main", table = "users", key = mapOf("id" to "user-$index"),
+                op = "INSERT", rowVersion = index.toLong(),
+                payload = Json.parseToJsonElement("""{"id":"user-$index","name":"é-$index"}"""),
+            )
+        }
+        assertEquals(computeCommittedBundleHashForTest(rows), canonicalCommittedBundleHash(rows))
+    }
+
+    @Test
     fun sha256_knownVectors() {
         assertEquals(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -83,6 +110,32 @@ class BundleHashTest {
         )
         for ((input, expected) in vectors) {
             assertEquals(expected, canonicalizeJsonElement(json.parseToJsonElement(input)), input)
+        }
+    }
+
+    @Test
+    fun canonicalizeJsonElement_keepsExactIntegersAndNumericStringsDistinct() {
+        val inputs = listOf("0", "1", "13", "-13", "2147483648", "-2147483649",
+            "9007199254740990", "-9007199254740990", "9007199254740991", "-9007199254740991")
+        for (input in inputs) {
+            assertEquals(input, canonicalizeJsonElement(Json.parseToJsonElement(input)), input)
+            assertEquals("\"$input\"", canonicalizeJsonElement(Json.parseToJsonElement("\"$input\"")), "numeric string $input")
+        }
+    }
+
+    @Test
+    fun canonicalizeJsonElement_preservesRoundingAndAlternateIntegerLexemes() {
+        val vectors = listOf(
+            "9007199254740992" to "9007199254740992",
+            "9007199254740993" to "9007199254740992",
+            "-9007199254740993" to "-9007199254740992",
+            "9223372036854775807" to "9223372036854776000",
+            "-9223372036854775808" to "-9223372036854776000",
+            "1.0" to "1", "13e0" to "13", "-0" to "0", "-0.00" to "0",
+            "1e21" to "1e+21", "1e-7" to "1e-7",
+        )
+        for ((input, expected) in vectors) {
+            assertEquals(expected, canonicalizeJsonElement(Json.parseToJsonElement(input)), input)
         }
     }
 

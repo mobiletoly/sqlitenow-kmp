@@ -1,0 +1,65 @@
+name: Oversqlite cross-repository conformance
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, ft-migration-support]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Verify SQLiteNow from a standalone checkout
+        if: github.event_name == 'push' && github.ref == 'refs/heads/ft-migration-support'
+        run: ./gradlew oversqliteComprehensive
+      - name: Check out Go-Oversync v0.5.0
+        uses: actions/checkout@v7
+        with:
+          repository: mobiletoly/go-oversync
+          ref: 3e6004a9b99ac0db82b04c32504cb3407c598bf7
+          path: .ci/go-oversync
+          persist-credentials: false
+      - name: Verify the Go contract
+        env:
+          GO_OVERSYNC_REPO: ${{ github.workspace }}/.ci/go-oversync
+          SQLITENOW_CONFORMANCE_EVIDENCE: ${{ runner.temp }}/paired-conformance
+          SQLITENOW_ORDINARY_PAIRED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$SQLITENOW_CONFORMANCE_EVIDENCE"
+          args=()
+          receipt_args=()
+          if [[ "$SQLITENOW_ORDINARY_PAIRED" == 'true' ]]; then
+            args+=('-Psqlitenow.ordinaryPairedRerun=true')
+            receipt_args+=(--ordinary-rerun)
+          fi
+          python3 tools/qualification/conformance_evidence.py begin "$proof" --go "$GO_OVERSYNC_REPO" "${receipt_args[@]}"
+          ./gradlew oversqliteCrossRepoConformance "${args[@]}" 2>&1 | tee "$proof/gradle.log"
+          python3 tools/qualification/conformance_evidence.py finish "$proof" --go "$GO_OVERSYNC_REPO"
+      - name: Retain paired contract evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: paired-conformance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paired-conformance/
+          if-no-files-found: error
+      - name: Retain failed paired diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paired-conformance-failed-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/paired-conformance/
+            library-oversqlite/build/test-results/oversqliteCrossRepoConformanceJvm/TEST-*.xml
+          if-no-files-found: warn
